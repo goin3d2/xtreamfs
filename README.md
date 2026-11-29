@@ -98,6 +98,14 @@ in Plex's `Preferences.xml`. Restart xtreamfs; the log then shows a line like
 `Plex: will scan changed folders in Movies (/xtream/vod/Movies), TV Shows (/xtream/vod/TV)`.
 After every refresh, xtreamfs asks Plex to scan just the folders that changed.
 
+### Making a media server look at folders again
+
+Plex skips folders whose modified time hasn't changed since it last scanned them,
+so a folder it once failed to read stays skipped. `POST /api/touch` with
+`{"paths": ["/TV/Show (2010) {tmdb-1}", ...]}` (paths relative to the mount)
+shows those folders, and the folders inside them, as modified now; Plex's next
+scan of the library then looks inside them.
+
 ## Settings and status page
 
 xtreamfs serves a page at `http://<server>:8099` with five tabs:

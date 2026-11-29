@@ -271,6 +271,11 @@ def start(fs, port, password=""):
                 if u.path == "/api/refresh":
                     fs.request_refresh()
                     return self._send(200, {"ok": True})
+                if u.path == "/api/touch":
+                    paths = self._body().get("paths") or []
+                    if not isinstance(paths, list):
+                        raise ValueError("paths must be a list")
+                    return self._send(200, fs.touch(paths))
                 if u.path == "/api/accept-shrink":
                     fs.accept_shrink()
                     return self._send(200, {"ok": True})

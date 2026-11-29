@@ -1343,6 +1343,9 @@ BLOCK = 128 * 1024
 UNAVAILABLE = (403, 404, 410)  # the provider refuses this particular title
 
 
+TOUCH_FOR = 365 * 86400  # how long a folder marked as modified stays so (going back would look like a change too)
+
+
 class Refused(Exception):
     """The provider refused a title (one of UNAVAILABLE): reconnecting won't help."""
 
@@ -2858,6 +2861,11 @@ class XtreamFS(fuse.Operations):
         self.size_fail = {}
         self.unavail_path = os.path.join(cfg.cache_dir, "unavailable.json")
         self.unavailable = self._load_json(self.unavail_path, {})  # key -> [status, time]
+        # Folders shown as modified at a given time (POST /api/touch), so media servers that skip
+        # unchanged folders look inside them again: path -> time.
+        self.touched_path = os.path.join(cfg.cache_dir, "touched.json")
+        self.touched = {k: v for k, v in self._load_json(self.touched_path, {}).items()
+                        if time.time() - v < TOUCH_FOR}
         self.unavail_dirty = False
         self.size_lock = threading.Lock()
         self.sizes_dirty = False
@@ -3668,7 +3676,7 @@ class XtreamFS(fuse.Operations):
     def getattr(self, path, fh=None):
         tree = self.tree
         if path in tree.dirs:
-            t = tree.dir_mtime.get(path, self.start) * NS
+            t = max(tree.dir_mtime.get(path, self.start), self.touched.get(path, 0)) * NS
             return {"st_mode": stat.S_IFDIR | 0o555, "st_nlink": 2,
                     "st_mtime": t, "st_ctime": t, "st_atime": t}
         e = tree.files.get(path)
@@ -3680,6 +3688,31 @@ class XtreamFS(fuse.Operations):
         return {"st_mode": stat.S_IFREG | 0o444, "st_nlink": 1,
                 "st_size": size, "st_mtime": e.mtime * NS,
                 "st_ctime": e.mtime * NS, "st_atime": e.mtime * NS}
+
+    def touch(self, paths):
+        """Show these folders, and the folders inside them, as modified now. Media servers that
+        skip folders they think they've scanned (Plex does) then look inside them again.
+        Paths are relative to the mount, e.g. "/TV/Show (2010) {tmdb-1}". Kept for TOUCH_FOR."""
+        tree, now, n, missing = self.tree, time.time(), 0, []
+        for p in paths:
+            p = "/" + str(p).strip().strip("/")
+            if p not in tree.dirs:
+                missing.append(p)
+                continue
+            stack = [p]
+            while stack:
+                d = stack.pop()
+                self.touched[d] = now
+                n += 1
+                for name in tree.dirs.get(d) or ():
+                    sub = f"{d}/{name}"
+                    if sub in tree.dirs:
+                        stack.append(sub)
+        for k in [k for k, v in self.touched.items() if now - v >= TOUCH_FOR]:
+            self.touched.pop(k, None)
+        self._save_json(self.touched_path, self.touched)
+        log.info("Marked %d folders as modified (%d not found)", n, len(missing))
+        return {"folders": n, "not_found": missing[:20], "not_found_count": len(missing)}
 
     def readdir(self, path, fh):
         tree = self.tree
