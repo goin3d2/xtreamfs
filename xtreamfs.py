@@ -1165,6 +1165,14 @@ class ConnectionPool:
                     return False
                 self.cond.wait(min(left, 5))
 
+    def holds(self, stream):
+        with self.cond:
+            if stream in self.active:
+                self.active.move_to_end(stream)
+                stream.last_used = time.time()
+                return True
+            return False
+
     def account_of(self, stream):
         with self.cond:
             return self.active.get(stream) or self.accounts()[0]
@@ -1502,8 +1510,10 @@ class Stream:
 
     def _open(self, offset):
         self._close_locked_by_pool()
-        self.fs.pool.release(self)
-        if not self.fs.pool.acquire(self):
+        # A file that jumps (a player reading the header, then the index at the end, then
+        # the start) keeps its slot while it reconnects: giving it back would let a scan take
+        # it and leave the player waiting at every jump.
+        if not self.fs.pool.holds(self) and not self.fs.pool.acquire(self):
             raise OSError(EIO, "provider connection limit reached")
         # Near either end of the file, start at a block boundary so the
         # whole block can go in the edge cache (costs under 128 KB extra).
@@ -1920,7 +1930,7 @@ class Prefetcher:
             slot = Stream(fs, e, 0)
             slot.busy = True  # never evicted mid-fetch; it lets go within a second or two
             deadline = time.time() + 20
-            while not fs.pool.try_acquire(slot):
+            while not fs.pool.try_acquire(slot, reserve=2):  # leave room for players opening files
                 if time.time() > deadline:
                     break
                 time.sleep(0.25)
