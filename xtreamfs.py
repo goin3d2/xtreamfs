@@ -1265,6 +1265,7 @@ class Stats:
         self.mem_reads = 0
         self.reconnects = 0
         self.stalled = self.stall_skips = 0
+        self.hidden = 0
         self.unavailable = 0
         self.fallbacks = set()  # titles moved to the other account after a refusal
         self.refused_by = collections.Counter()  # account -> refused requests
@@ -1345,6 +1346,8 @@ class Stats:
                 msg += " | %d file sizes corrected" % self.resized
             if self.stalled:
                 msg += " | %d files the provider sends nothing for" % self.stalled
+            if self.hidden:
+                msg += " | %d titles every account refuses hidden" % self.hidden
             if self.stall_skips:
                 msg += " | %d opens of those failed at once" % self.stall_skips
             if len(self.refused_by) > 1 or self.fallbacks:
@@ -3646,7 +3649,11 @@ class XtreamFS(fuse.Operations):
             pool.mark_full(acct)
             log.info("Provider says the %s account is at its connection limit (HTTP %s)",
                      acct, r.status_code)
-        if not others or (stream is not None and not pool.move(stream, others[0], timeout=3)):
+        if not others:
+            if not limit:
+                self._refused_everywhere(entry, r.status_code)
+            return r
+        if stream is not None and not pool.move(stream, others[0], timeout=3):
             return r
         r2 = self._get(entry, byte_range, timeout, others[0])
         if r2.status_code in (200, 206):
@@ -3657,8 +3664,31 @@ class XtreamFS(fuse.Operations):
                 self.stats.fallbacks.add(entry.key)
             r.close()
             return r2
+        if not limit and r2.status_code in UNAVAILABLE:
+            self._refused_everywhere(entry, r.status_code)
         r2.close()
         return r
+
+    def _refused_everywhere(self, entry, status):
+        """Every account refused this title. Unless an account is at (or near) its limit,
+        where the provider uses the same codes, the title is gone or broken: hide it and
+        fail opens at once, like titles refused when their size is first looked up
+        (checked again after UNAVAILABLE_RETRY). Otherwise media scans open it again and
+        again, each time costing a round of refused requests."""
+        pool = self.pool
+        now = time.time()
+        for a in pool.accounts():
+            if pool.full_until.get(a, 0) > now or pool._room(a, hard=True) < 0:
+                return
+        with self.size_lock:
+            if entry.key in self.unavailable and now - self.unavailable[entry.key][1] < 60:
+                return
+            self.unavailable[entry.key] = [status, now]
+            self.unavail_dirty = True
+        log.debug("Every account refuses %s (HTTP %s); hidden until it's checked again",
+                  entry.key, status)
+        with self.stats.lock:
+            self.stats.hidden += 1
 
     def _get(self, entry, byte_range, timeout, acct):
         """One ranged GET on one account. Xtream servers usually answer with a redirect to
@@ -3823,6 +3853,8 @@ class XtreamFS(fuse.Operations):
         if self.is_stalled(e):
             self.stats.stall(skipped=True)
             raise fuse.FuseOSError(EIO)
+        if self.is_unavailable(e):
+            raise fuse.FuseOSError(ENOENT)
         size = self._size(e)
         if not size:
             raise fuse.FuseOSError(EIO)

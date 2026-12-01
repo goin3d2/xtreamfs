@@ -517,7 +517,9 @@ Provider, last 60s: 42 requests for 15 files | first byte avg 1.84s, p90 3.10s |
 - **files the provider sends nothing for** / **opens of those failed at once**
   are broken uploads that answer but never send data (see above).
 - **unavailable at provider** are titles the provider refuses (403/404), usually
-  broken uploads. They're hidden from Plex and checked again daily; the list is
+  broken uploads. A title every account refuses while playing or scanning is
+  hidden the same way (*titles every account refuses hidden*), unless an account
+  is at its limit. They're hidden from Plex and checked again daily; the list is
   in `config/unavailable.json`.
 - **errors** above zero during a scan usually mean throttling or a connection
   limit. Lower the load or check `MAX_STREAMS`.
