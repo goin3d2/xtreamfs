@@ -178,8 +178,14 @@ of stream requests. To keep the load down:
   minutes. The log's provider line counts refusals per account.
 - **File sizes are looked up once** with a 1-byte request and cached in
   `config/sizes.json`, so restarts and rescans don't repeat it. If the provider
-  later replaces a file with a smaller one, the first read past its new end
-  (an HTTP 416) corrects the saved size, and the read ends there cleanly.
+  later replaces a file with a different one, the size the provider reports
+  when the file is opened (or an HTTP 416 past its new end) corrects the saved
+  size, and reads end there cleanly instead of waiting through reconnects.
+- **Files the provider sends nothing for fail fast.** Some broken uploads
+  accept the connection but never send a byte. xtreamfs tries once more (on
+  the other account, if there is one), then fails the file and fails any open
+  of it at once for the next six hours, so a scan doesn't wait a minute on
+  each one every time.
 - **Turn on pre-fetch for first scans** (`PREFETCH=5`). Plex analyses a show's
   episodes one at a time, and each one costs a couple of seconds of provider
   round trips. With pre-fetch on, opening an episode fetches the start and end
@@ -508,6 +514,8 @@ Provider, last 60s: 42 requests for 15 files | first byte avg 1.84s, p90 3.10s |
   *reads served from memory* should climb.
 - **file sizes corrected** are files the provider replaced with a different
   size since xtreamfs first saw them.
+- **files the provider sends nothing for** / **opens of those failed at once**
+  are broken uploads that answer but never send data (see above).
 - **unavailable at provider** are titles the provider refuses (403/404), usually
   broken uploads. They're hidden from Plex and checked again daily; the list is
   in `config/unavailable.json`.

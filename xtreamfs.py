@@ -1245,6 +1245,7 @@ NS = 1_000_000_000
 SKIP_FORWARD = 4 * 1024 * 1024  # read through small forward gaps instead of reconnecting
 STREAM_TIMEOUT = (15, 20)  # connect, and longest wait for the next bytes before reconnecting
 RECONNECT_DELAYS = (1, 2, 4, 8, 15)
+STALL_FOR = 6 * 3600  # a file the provider sends nothing for is failed at once for this long
 RA_CHUNK = 256 * 1024
 RA_KEEP_BEHIND = 2 * 1024 * 1024  # kept behind the player, for slightly out-of-order reads
 RA_IDLE = 30  # seconds paused with a full buffer before the connection is let go
@@ -1263,6 +1264,7 @@ class Stats:
         self.prefetched = self.resized = 0
         self.mem_reads = 0
         self.reconnects = 0
+        self.stalled = self.stall_skips = 0
         self.unavailable = 0
         self.fallbacks = set()  # titles moved to the other account after a refusal
         self.refused_by = collections.Counter()  # account -> refused requests
@@ -1302,6 +1304,13 @@ class Stats:
         with self.lock:
             self.resized += 1
 
+    def stall(self, skipped=False):
+        with self.lock:
+            if skipped:
+                self.stall_skips += 1
+            else:
+                self.stalled += 1
+
     def mem_read(self):
         with self.lock:
             self.mem_reads += 1
@@ -1316,7 +1325,8 @@ class Stats:
 
     def report(self, interval):
         with self.lock:
-            if not self.requests and not self.mem_reads and not self.prefetched:
+            if not self.requests and not self.mem_reads and not self.prefetched \
+                    and not self.stall_skips:
                 return None
             t = sorted(self.ttfb) or [0]
             msg = ("Provider, last %ds: %d requests for %d files | first byte avg %.2fs, "
@@ -1333,6 +1343,10 @@ class Stats:
                 msg += " | %d files pre-fetched" % self.prefetched
             if self.resized:
                 msg += " | %d file sizes corrected" % self.resized
+            if self.stalled:
+                msg += " | %d files the provider sends nothing for" % self.stalled
+            if self.stall_skips:
+                msg += " | %d opens of those failed at once" % self.stall_skips
             if len(self.refused_by) > 1 or self.fallbacks:
                 names = {"main": "main account", "mount": "second account"}
                 msg += " (" + ", ".join(f"{v} on the {names.get(k, k)}"
@@ -1466,6 +1480,7 @@ class Stream:
         self.size = size
         self.resp = None
         self.pos = 0
+        self.resp_pos = -1  # where the current provider response started
         self.lock = threading.Lock()
         self._busy = False
         self.ra = None  # ReadAhead while the file is playing
@@ -1488,6 +1503,10 @@ class Stream:
     def _connect(self, pos):
         """A new provider connection from `pos` on (this stream's pool slot is kept)."""
         r = self.fs.fetch(self.entry, f"bytes={pos}-", STREAM_TIMEOUT, self)
+        if r.status_code == 416:
+            total = range_total(r)
+            r.close()
+            raise SizeChanged(total)
         if r.status_code != 206:
             r.close()
             raise Refused(r.status_code) if r.status_code in UNAVAILABLE else \
@@ -1536,10 +1555,16 @@ class Stream:
             r.close()
             self.fs.pool.release(self)
             raise OSError(EIO, f"HTTP {r.status_code}")
+        if r.status_code == 206:
+            total = range_total(r)
+            if total and total != self.size:
+                # The provider replaced the file: the size it reports now is the real one.
+                self.fs.set_size(self.entry, total, self.size)
+                self.size = total
         self.resp = r
-        self.pos = start
+        self.resp_pos = self.pos = start
         self.acc_pos = None
-        if start < offset:
+        if start < offset and start < self.size:
             self._read_exact(offset - start)  # read forward, filling the cache
 
     def read(self, size, offset):
@@ -1582,6 +1607,9 @@ class Stream:
                             return b""
                         size = min(size, self.size - offset)
                         self._open(offset)
+                    if offset >= self.size:
+                        return b""  # the file turned out shorter than its saved size
+                    size = min(size, self.size - offset)
                 elif offset > self.pos:
                     self._read_exact(offset - self.pos)
                 data = self._read_exact(size)
@@ -1613,7 +1641,7 @@ class Stream:
             self.ra = ReadAhead(self, resp, self.pos, limit)
 
     def _read_exact(self, n):
-        chunks, got, tries = [], 0, 0
+        chunks, got, tries, blank = [], 0, 0, 0
         while got < n:
             err = None
             try:
@@ -1625,21 +1653,47 @@ class Stream:
                 if self.resp is not None and at < self.size:
                     self.resp.close()  # it's broken; don't read from it again
                     self.resp = None
+                    if at == self.resp_pos:
+                        blank += 1  # the provider answered but sent nothing at all
                 if at >= self.size:
                     break
+                if blank >= 2:
+                    # Twice no data (the second time on the other account, if there is
+                    # one): the file is broken at the provider. Fail it now, and fail
+                    # it at once for a while instead of making every scan wait.
+                    self.fs.mark_stalled(self.entry)
+                    raise OSError(EIO, "provider sends nothing for this file")
                 if tries >= self.fs.cfg.reconnect_tries:
                     raise err or OSError(EIO, "provider connection lost")
+                if blank:
+                    self.fs.avoid_account(self.entry, self)  # try the other account next
                 # The connection dropped (or stalled) before the end: pick up where it stopped.
                 time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
                 tries += 1
                 try:
                     r = self._connect(at)
+                except SizeChanged as e:
+                    # The provider replaced the file with a shorter one: it ends here.
+                    new = e.size or self.fs.reprobe_size(self.entry)
+                    if not new:
+                        raise OSError(EIO, "HTTP 416")
+                    if new != self.size:
+                        self.fs.set_size(self.entry, new, self.size)
+                        self.size = new
+                    if at >= self.size:
+                        break
+                    continue
                 except Refused as e:
                     raise OSError(EIO, f"HTTP {e.status} on reconnect")  # no point trying again
                 except Exception as e:
                     log.debug("Reconnect %d for %s at %d failed: %s", tries, self.entry.key, at, e)
                     continue
+                total = range_total(r)
+                if total and total != self.size:
+                    self.fs.set_size(self.entry, total, self.size)
+                    self.size = total
                 self.resp = r
+                self.resp_pos = at
                 self.fs.stats.reconnect()
                 log.info("Provider connection for %s dropped at %.0f MB; picked up again",
                          self.entry.key, at / 2**20)
@@ -1786,6 +1840,11 @@ class ReadAhead:
                         return
                     try:
                         r = s._connect(pos)
+                    except SizeChanged as e:
+                        if e.size and e.size != s.size:
+                            s.fs.set_size(s.entry, e.size, s.size)
+                            s.size = e.size
+                        return  # the file ends here (reads past it are end-of-file)
                     except Refused as e:
                         self.failed = f"HTTP {e.status}"
                         return
@@ -1925,7 +1984,7 @@ class Prefetcher:
                     self.cond.wait()
                 e = self.queue.popleft()
                 self.queued.discard(e.key)
-            if fs.is_unavailable(e) or self._cached(e, fs.sizes.get(e.key)):
+            if fs.is_unavailable(e) or fs.is_stalled(e) or self._cached(e, fs.sizes.get(e.key)):
                 continue
             slot = Stream(fs, e, 0)
             slot.busy = True  # never evicted mid-fetch; it lets go within a second or two
@@ -2855,6 +2914,7 @@ class XtreamFS(fuse.Operations):
         # out): entry key -> time. These stream on the main account instead, for a day.
         # (title, account) -> when that account refused it and the other served it
         self.refused_on = {}
+        self.stalled = {}  # key -> when the provider last sent nothing for it
         self.tree = Tree()
         self.tree_lock = threading.Lock()
         self.handles = {}
@@ -3485,6 +3545,25 @@ class XtreamFS(fuse.Operations):
 
     # ---- sizes -----------------------------------------------------------
 
+    def mark_stalled(self, entry):
+        self.stalled[entry.key] = time.time()
+        self.stats.stall()
+        log.info("The provider sends nothing for %s; it fails at once for the next %d hours",
+                 entry.key, STALL_FOR // 3600)
+
+    def is_stalled(self, entry):
+        t = self.stalled.get(entry.key)
+        if t and time.time() - t < STALL_FOR:
+            return True
+        if t:
+            self.stalled.pop(entry.key, None)
+        return False
+
+    def avoid_account(self, entry, stream):
+        """Make the next connection for this title go to the other account."""
+        if len(self.pool.accounts()) > 1:
+            self.refused_on[(entry.key, self.pool.account_of(stream))] = time.time()
+
     def is_unavailable(self, entry):
         u = self.unavailable.get(entry.key)
         return bool(u) and time.time() - u[1] < self.cfg.unavailable_retry
@@ -3741,6 +3820,9 @@ class XtreamFS(fuse.Operations):
         e = self.tree.files.get(path)
         if not e:
             raise fuse.FuseOSError(ENOENT)
+        if self.is_stalled(e):
+            self.stats.stall(skipped=True)
+            raise fuse.FuseOSError(EIO)
         size = self._size(e)
         if not size:
             raise fuse.FuseOSError(EIO)
