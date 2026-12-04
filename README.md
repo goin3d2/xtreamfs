@@ -253,6 +253,7 @@ All settings go in `.env`. See `.env.example` for the full list with notes.
 | `EMBY_KEY` | | An Emby API key (Dashboard → Advanced → API Keys); masked in the logs |
 | `EMBY_PATH` | `STRM_DIR` | The `.strm` folder's path as Emby sees it, e.g. `/vod` |
 | `EMBY_MOUNT_PATH` | | For Emby libraries that play from the mount: the mount's path inside the Emby container, e.g. `/vodmount`. After each refresh xtreamfs tells Emby which of those folders changed (a FUSE mount sends no change notifications) |
+| `EMBY_FILL_DETAILS` | `true` | Every 30 minutes, when Emby's library scan isn't running, ask Emby to refresh movies and shows added in the last week that still have no description or poster. Emby holds refreshes while a scan runs, so titles added during a long scan otherwise never get their details. Each title is tried at most three times, a day apart |
 | `POSTEROVERLAY_URL` | | posteroverlay's address, e.g. `http://<server>:8095`. After a sync that added titles, xtreamfs starts a posteroverlay run two minutes later, so new titles get their poster without waiting for its schedule |
 | `POSTEROVERLAY_SERVER` | | The posteroverlay server id to run (blank: all of them) |
 

@@ -261,6 +261,10 @@ class Config:
         self.emby_mount_path = (env("EMBY_MOUNT_PATH", "") or "").strip().rstrip("/")
         if len(self.emby_key) >= 3 and self.emby_key not in SECRETS:
             SECRETS.append(self.emby_key)
+        # Titles Emby added while a library scan was running get no details (Emby holds their
+        # refresh until the scan ends, then forgets it). Every so often, with no scan running,
+        # ask Emby to refresh new movies and shows that still have no description or poster.
+        self.emby_fill_details = (env("EMBY_FILL_DETAILS", "true") or "").strip().lower() not in ("0", "false", "no", "off")
         # posteroverlay (poster overlays and missing artwork): asked for a run after each sync that added
         # titles, so new ones get their poster within minutes instead of at its next scheduled run.
         self.posteroverlay_url = (env("POSTEROVERLAY_URL", "") or "").strip().rstrip("/")
@@ -2198,6 +2202,29 @@ class EmbyNotifier:
         u = self.cfg.emby_url
         return u + ("" if u.endswith("/emby") else "/emby") + endpoint
 
+    def scan_running(self):
+        """Whether Emby's library scan is going (it holds item refreshes until it ends)."""
+        r = self.s.get(self._url("/ScheduledTasks"), params={"IsHidden": "false"}, timeout=30)
+        r.raise_for_status()
+        return any(t.get("Key") == "RefreshLibrary" and t.get("State") != "Idle" for t in r.json())
+
+    def missing_details(self, days):
+        """Ids of movies and shows added in the last `days` days that have neither a
+        description nor a poster."""
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        r = self.s.get(self._url("/Items"), params={
+            "Recursive": "true", "IncludeItemTypes": "Movie,Series", "MinDateCreated": since,
+            "Fields": "Overview", "EnableUserData": "false", "Limit": 20000}, timeout=300)
+        r.raise_for_status()
+        return [str(it["Id"]) for it in r.json().get("Items", [])
+                if not it.get("Overview") and "Primary" not in (it.get("ImageTags") or {})]
+
+    def refresh(self, item_id):
+        r = self.s.post(self._url(f"/Items/{item_id}/Refresh"), params={
+            "Recursive": "true", "MetadataRefreshMode": "FullRefresh", "ImageRefreshMode": "FullRefresh",
+            "ReplaceAllMetadata": "false", "ReplaceAllImages": "false"}, timeout=30)
+        r.raise_for_status()
+
     def libraries(self):
         """[(name, item id, [folders])] for every Emby library."""
         r = self.s.get(self._url("/Library/VirtualFolders"), timeout=30)
@@ -2966,6 +2993,8 @@ class XtreamFS(fuse.Operations):
         if (self.strm or cfg.emby_mount_path) and cfg.emby_url and cfg.emby_key:
             self.emby = EmbyNotifier(cfg, cfg.strm_dir if self.strm else None)
             threading.Thread(target=self._emby_check, daemon=True).start()
+            if cfg.emby_fill_details:
+                threading.Thread(target=self._emby_details_loop, daemon=True, name="emby-details").start()
         if self.strm:
             # Emby and posteroverlay are told about each sync's changes (posteroverlay can be set up later).
             self.strm.on_change = self._after_sync
@@ -3012,6 +3041,47 @@ class XtreamFS(fuse.Operations):
         ok, msg = self.emby.check()
         (log.info if ok else log.warning)(msg)
         STATUS["emby"] = {"time": int(time.time()), "check": msg}
+
+    # Emby details: how often to look, how far back, how often per title, how many per round.
+    DETAILS_EVERY = 1800
+    DETAILS_DAYS = 7
+    DETAILS_RETRY = 20 * 3600
+    DETAILS_TRIES = 3
+    DETAILS_MAX = 300
+
+    def _emby_details_loop(self):
+        path = os.path.join(self.cfg.cache_dir, "emby-details.json")
+        tried = self._load_json(path, {})  # item id -> [tries, last time]
+        time.sleep(300)
+        while True:
+            try:
+                self._emby_fill_details(tried)
+            except Exception as e:
+                log.warning("Emby: couldn't check new titles for missing details: %s", scrub(e))
+            now = time.time()
+            for k in [k for k, v in tried.items() if now - v[1] > self.DETAILS_DAYS * 86400 * 2]:
+                tried.pop(k, None)
+            self._save_json(path, tried)
+            time.sleep(self.DETAILS_EVERY)
+
+    def _emby_fill_details(self, tried):
+        """Ask Emby to refresh new titles that have no description or poster. Emby holds
+        refreshes while its library scan runs, and titles it added meanwhile never get one,
+        so this only runs with no scan going. Each title is tried a few times at most:
+        some simply have no details at TMDb."""
+        if self.emby.scan_running():
+            return
+        now = time.time()
+        todo = [i for i in self.emby.missing_details(self.DETAILS_DAYS)
+                if tried.get(i, [0, 0])[0] < self.DETAILS_TRIES and now - tried.get(i, [0, 0])[1] > self.DETAILS_RETRY]
+        for i in todo[:self.DETAILS_MAX]:
+            self.emby.refresh(i)
+            n = tried.get(i, [0, 0])[0] + 1
+            tried[i] = [n, now]
+        if todo:
+            log.info("Emby: asked for details for %d new title(s) that had no description or poster",
+                     min(len(todo), self.DETAILS_MAX))
+        STATUS["emby_details"] = {"time": int(now), "asked": min(len(todo), self.DETAILS_MAX)}
 
     # Emby adds new titles in the background after it's told about them; give it this long before
     # posteroverlay lists them.
