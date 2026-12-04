@@ -53,7 +53,7 @@ EDITABLE = {
     "STRM_NFO", "STRM_NFO_LOCK", "MOVIE_DETAILS", "MOVIE_DETAILS_SKIP", "MOVIE_ARTWORK", "UNAVAILABLE_RETRY_HOURS", "REDIRECT_CACHE_MINUTES",
     "SERIES_THEMES", "TMDB_API_KEY", "THEME_LOOKUPS", "THEME_RETRY_DAYS",
     "MAX_STREAMS", "USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
-    "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "LOG_LEVEL",
+    "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS", "LOG_LEVEL",
     "READ_AHEAD_MB", "READ_AHEAD_START_MB", "RECONNECT_TRIES",
     "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER",
     "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX",
@@ -231,6 +231,8 @@ class Config:
         self.prefetch = max(0, int(float(env("PREFETCH", "0") or 0)))
         self.prefetch_head_mb = max(0.0, float(env("PREFETCH_HEAD_MB", "3")))
         self.prefetch_tail_mb = max(0.0, float(env("PREFETCH_TAIL_MB", "1")))
+        # How many files are pre-fetched at once (each uses a free provider connection).
+        self.prefetch_workers = max(1, int(float(env("PREFETCH_WORKERS", "2") or 2)))
         # During playback, keep reading this far ahead of the player on the same
         # provider connection, so a slow or dropped connection doesn't stall it (0 = off).
         self.read_ahead_mb = max(0.0, float(env("READ_AHEAD_MB", "64") or 0))
@@ -1913,7 +1915,7 @@ class Prefetcher:
         self.queued = set()
         self.cond = threading.Condition()
         self.sorted = OrderedDict()  # (id(tree), folder) -> sorted names
-        workers = max(1, min(2, fs.cfg.max_streams - 1))
+        workers = max(1, min(getattr(fs.cfg, "prefetch_workers", 2), fs.cfg.max_streams - 1))
         for _ in range(workers):
             threading.Thread(target=self._worker, daemon=True).start()
         log.info("Pre-fetch on: %d files ahead, first %.1f MB and last %.1f MB of each "

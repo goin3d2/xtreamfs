@@ -106,6 +106,9 @@ FIELDS = [
      "At most the cached edge size."),
     ("PREFETCH_TAIL_MB", "Streaming", "Pre-fetch end of each file (MB)", "number", "1",
      "Where MKV and MP4 files keep their index."),
+    ("PREFETCH_WORKERS", "Streaming", "Pre-fetch workers", "number", "2",
+     "How many files are pre-fetched at once. Each uses a provider connection nobody else "
+     "needs; more keeps up with a fast scan (4 suits a big first scan)."),
     ("PLEX_URL", "Plex", "Plex server address", "text", "",
      "e.g. http://<server>:32400. With a token, xtreamfs asks Plex to scan just the "
      "folders each refresh changed (the mount can't notify Plex itself)."),
@@ -133,13 +136,13 @@ FIELDS = [
     ("LOG_LEVEL", "Streaming", "Log level", "choice:DEBUG,INFO,WARNING,ERROR", "INFO", ""),
 ]
 RESTART = {"USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
-           "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB",
+           "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS",
            "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX", "EMBY_URL", "EMBY_KEY", "EMBY_PATH"}
 # Settings that only affect streaming through the Plex mount.
 MOUNT_ONLY = {"MAX_STREAMS", "REDIRECT_CACHE_MINUTES", "CACHE_MB", "CACHE_EDGE_MB",
               "READ_AHEAD_MB", "READ_AHEAD_START_MB", "RECONNECT_TRIES",
               "ACCOUNT_ORDER", "MAIN_STREAMS", "MOUNT_STREAMS",
-              "STATS_INTERVAL", "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB",
+              "STATS_INTERVAL", "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS",
               "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX"}
 CATEGORY_KEYS = {"MOVIE_CATEGORIES", "SERIES_CATEGORIES", "MOVIE_EXCLUDE", "SERIES_EXCLUDE",
                  "MOVIE_FOLDERS", "SERIES_FOLDERS"}
