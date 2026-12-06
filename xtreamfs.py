@@ -1251,6 +1251,7 @@ NS = 1_000_000_000
 SKIP_FORWARD = 4 * 1024 * 1024  # read through small forward gaps instead of reconnecting
 STREAM_TIMEOUT = (15, 20)  # connect, and longest wait for the next bytes before reconnecting
 RECONNECT_DELAYS = (1, 2, 4, 8, 15)
+STALL_HEAD = 16 * 2**20  # only a file that sends nothing at its start is taken as broken
 STALL_FOR = 6 * 3600  # a file the provider sends nothing for is failed at once for this long
 RA_CHUNK = 256 * 1024
 RA_KEEP_BEHIND = 2 * 1024 * 1024  # kept behind the player, for slightly out-of-order reads
@@ -1490,6 +1491,7 @@ class Stream:
         self.resp = None
         self.pos = 0
         self.resp_pos = -1  # where the current provider response started
+        self.got_any = False  # whether the provider has sent this file anything yet
         self.lock = threading.Lock()
         self._busy = False
         self.ra = None  # ReadAhead while the file is playing
@@ -1587,6 +1589,7 @@ class Stream:
                     data = self.ra.take(offset, size)
                     if data is not None:
                         self.fs.pool.touch(self)
+                        self.got_any = self.got_any or bool(data)
                         return data
                     # The player jumped outside the buffer (or it ran dry): carry on
                     # with an ordinary connection from where it asked.
@@ -1666,10 +1669,13 @@ class Stream:
                         blank += 1  # the provider answered but sent nothing at all
                 if at >= self.size:
                     break
-                if blank >= 2:
-                    # Twice no data (the second time on the other account, if there is
-                    # one): the file is broken at the provider. Fail it now, and fail
-                    # it at once for a while instead of making every scan wait.
+                if blank >= 2 and not self.got_any and at < STALL_HEAD:
+                    # Twice no data at the start of a file that has never sent a byte
+                    # (the second time on the other account, if there is one): it's
+                    # broken at the provider. Fail it now, and fail it at once for a
+                    # while instead of making every scan wait. A file that has played,
+                    # or a read further in (resuming after a pause), is never failed
+                    # like this: the provider is only slow, so keep trying.
                     self.fs.mark_stalled(self.entry)
                     raise OSError(EIO, "provider sends nothing for this file")
                 if tries >= self.fs.cfg.reconnect_tries:
@@ -1709,6 +1715,7 @@ class Stream:
                 continue
             chunks.append(b)
             got += len(b)
+            self.got_any = True
         data = b"".join(chunks)
         self._feed(self.pos, data)
         self.pos += got
