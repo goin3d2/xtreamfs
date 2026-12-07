@@ -1110,16 +1110,32 @@ class ConnectionPool:
         return None
 
     def _evict(self, stream, allowed=None):
-        """Close the least recently used idle connection that would make room."""
+        """Make room: close the least recently used idle connection; failing that, for a
+        player, a pre-fetch, then a scan's read (it reconnects when it can). Playback
+        never waits for background work."""
         total_full = len(self.active) >= self.limit
-        for victim in list(self.active):
-            a = self.active[victim]
-            if victim is stream or victim.busy or (allowed is not None and a not in allowed):
-                continue
-            if total_full or self._room(a) + 1 > 0:
-                victim._close_locked_by_pool()
-                self.active.pop(victim, None)
-                return True
+        playing = getattr(stream, "ra", None) is not None
+        background = not playing and getattr(stream, "background", False)
+        for rank in (0, 1, 2):
+            for victim in list(self.active):
+                a = self.active[victim]
+                if victim is stream or (allowed is not None and a not in allowed):
+                    continue
+                if rank == 0 and victim.busy:
+                    continue
+                if rank == 1 and (background or not getattr(victim, "background", False)):
+                    continue
+                if rank == 2 and (not playing or getattr(victim, "ra", None) is not None
+                                  or getattr(victim, "background", False)):
+                    continue
+                if total_full or self._room(a) + 1 > 0:
+                    victim._close_locked_by_pool()
+                    self.active.pop(victim, None)
+                    if rank:
+                        log.debug("Made room for %s: took the connection of %s",
+                                  getattr(getattr(stream, "entry", None), "key", "?"),
+                                  getattr(getattr(victim, "entry", None), "key", "?"))
+                    return True
         return False
 
     def acquire(self, stream, timeout=30, allowed=None):
@@ -1249,7 +1265,7 @@ class ConnectionPool:
 
 NS = 1_000_000_000
 SKIP_FORWARD = 4 * 1024 * 1024  # read through small forward gaps instead of reconnecting
-STREAM_TIMEOUT = (15, 20)  # connect, and longest wait for the next bytes before reconnecting
+STREAM_TIMEOUT = (15, 8)  # connect, and longest wait for the next bytes before reconnecting
 RECONNECT_DELAYS = (1, 2, 4, 8, 15)
 STALL_HEAD = 16 * 2**20  # only a file that sends nothing at its start is taken as broken
 STALL_FOR = 6 * 3600  # a file the provider sends nothing for is failed at once for this long
@@ -1680,7 +1696,7 @@ class Stream:
                     raise OSError(EIO, "provider sends nothing for this file")
                 if tries >= self.fs.cfg.reconnect_tries:
                     raise err or OSError(EIO, "provider connection lost")
-                if blank:
+                if blank or tries >= 1:
                     self.fs.avoid_account(self.entry, self)  # try the other account next
                 # The connection dropped (or stalled) before the end: pick up where it stopped.
                 time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
@@ -1817,6 +1833,7 @@ class ReadAhead:
 
     def _run(self):
         s, tries = self.s, 0
+        last_drop = -1
         try:
             while True:
                 with self.cond:
@@ -1850,6 +1867,11 @@ class ReadAhead:
                                     "be picked up again: %s", s.entry.key, pos / 2**20,
                                     scrub(self.failed))
                         return
+                    if pos == last_drop:
+                        # Stuck at the same spot again: the provider is slow on this
+                        # account; the other account often isn't.
+                        s.fs.avoid_account(s.entry, s)
+                    last_drop = pos
                     time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
                     tries += 1
                     if self.stopped:
@@ -2003,7 +2025,8 @@ class Prefetcher:
             if fs.is_unavailable(e) or fs.is_stalled(e) or self._cached(e, fs.sizes.get(e.key)):
                 continue
             slot = Stream(fs, e, 0)
-            slot.busy = True  # never evicted mid-fetch; it lets go within a second or two
+            slot.busy = True  # not taken as idle; but a player or a real read may take it
+            slot.background = True
             deadline = time.time() + 20
             while not fs.pool.try_acquire(slot, reserve=2):  # leave room for players opening files
                 if time.time() > deadline:

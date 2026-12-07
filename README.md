@@ -181,6 +181,12 @@ of stream requests. To keep the load down:
   later replaces a file with a different one, the size the provider reports
   when the file is opened (or an HTTP 416 past its new end) corrects the saved
   size, and reads end there cleanly instead of waiting through reconnects.
+- **Playback comes first.** When every provider connection is in use and a player
+  needs one, xtreamfs takes it from a pre-fetch, then from a library scan's read
+  (which reconnects when there's room), never from another player.
+- **Stalls are noticed in 8 seconds.** A connection that sends nothing for 8
+  seconds is reconnected; if the provider is stuck at the same spot again, the
+  next try goes to the other account (when there is one).
 - **Files the provider sends nothing for fail fast.** Some broken uploads
   accept the connection but never send a byte. xtreamfs tries once more (on
   the other account, if there is one), then fails the file and fails any open
