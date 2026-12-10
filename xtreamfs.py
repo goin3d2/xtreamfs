@@ -1138,6 +1138,25 @@ class ConnectionPool:
                     return True
         return False
 
+    def _swap(self, stream, account):
+        """Close one of our connections on `account` that isn't a player's (idle first, then
+        pre-fetch, then a scan's read; it reconnects when it can) so `stream` can take its slot."""
+        for rank in (0, 1, 2):
+            for victim, a in list(self.active.items()):
+                if victim is stream or a != account or getattr(victim, "ra", None) is not None:
+                    continue
+                if rank == 0 and victim.busy:
+                    continue
+                if rank == 1 and not getattr(victim, "background", False):
+                    continue
+                victim._close_locked_by_pool()
+                self.active.pop(victim, None)
+                log.debug("Made room on the %s account for %s: took the connection of %s", account,
+                          getattr(getattr(stream, "entry", None), "key", "?"),
+                          getattr(getattr(victim, "entry", None), "key", "?"))
+                return True
+        return False
+
     def acquire(self, stream, timeout=30, allowed=None):
         with self.cond:
             self.active.pop(stream, None)
@@ -1167,16 +1186,23 @@ class ConnectionPool:
                     return True
             return False
 
-    def move(self, stream, account, timeout=10, hard=False):
+    def move(self, stream, account, timeout=10, hard=False, swap=False):
         """Put a stream's connection on another account (when the provider refused the
         first one). With `hard`, the account's own limit applies rather than xtreamfs's cap
-        for it (the title can only play there). False when there's no room in time."""
+        for it (the title can only play there). With `swap` (a player stuck on its account),
+        when that account has no room, one of our background or scan connections there is
+        closed and its slot handed over: our count on that account stays the same.
+        False when there's no room in time."""
         with self.cond:
             if self.active.get(stream) == account:
                 return True
             deadline = time.time() + timeout
             while True:
                 if account in self.accounts() and self._room(account, hard) > 0:
+                    self.active[stream] = account
+                    self.cond.notify_all()
+                    return True
+                if swap and account in self.accounts() and self._swap(stream, account):
                     self.active[stream] = account
                     self.cond.notify_all()
                     return True
@@ -1726,8 +1752,8 @@ class Stream:
                 self.resp = r
                 self.resp_pos = at
                 self.fs.stats.reconnect()
-                log.info("Provider connection for %s dropped at %.0f MB; picked up again",
-                         self.entry.key, at / 2**20)
+                log.info("Provider connection for %s dropped at %.0f MB; picked up again (%s account)",
+                         self.entry.key, at / 2**20, self.fs.pool.account_of(self))
                 continue
             chunks.append(b)
             got += len(b)
@@ -1896,7 +1922,8 @@ class ReadAhead:
                         self.resp = r
                     s.fs.stats.reconnect()
                     log.info("Provider connection for %s dropped at %.0f MB; picked up again "
-                             "(the player read from the buffer meanwhile)", s.entry.key, pos / 2**20)
+                             "(%s account; the player read from the buffer meanwhile)",
+                             s.entry.key, pos / 2**20, s.fs.pool.account_of(s))
                     continue
                 tries = 0
                 s.fs.stats.add_bytes(len(b))
@@ -3741,8 +3768,18 @@ class XtreamFS(fuse.Operations):
         acct = pool.account_of(stream) if stream is not None else pool.accounts()[0]
         others = [a for a in pool.accounts() if a != acct]
         if others and time.time() - self.refused_on.get((entry.key, acct), 0) < MOVED_FOR:
-            if stream is None or pool.move(stream, others[0], timeout=2):
+            # A stream (not a pre-fetch) stuck on one account may take one of our non-player
+            # connections on the other account; a player's read may not wait long.
+            playing = getattr(stream, "ra", None) is not None
+            swap = stream is not None and not getattr(stream, "background", False)
+            if stream is None or pool.move(stream, others[0], timeout=5 if swap else 2, swap=swap):
+                if stream is not None:
+                    log.info("%s moved to the %s account (the %s account was stuck on it)",
+                             entry.key, others[0], acct)
                 acct, others = others[0], [acct]
+            elif playing:
+                log.warning("%s is stuck on the %s account and the %s account had no free "
+                            "connection to move it to", entry.key, acct, others[0])
         r = self._get(entry, byte_range, timeout, acct)
         if r.status_code not in UNAVAILABLE and r.status_code not in LIMIT_REFUSED:
             return r
