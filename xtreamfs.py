@@ -57,7 +57,7 @@ EDITABLE = {
     "MAX_STREAMS", "USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
     "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS", "LOG_LEVEL",
     "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS", "RECONNECT_TRIES",
-    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER",
+    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY",
     "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX",
     "EMBY_URL", "EMBY_KEY", "EMBY_PATH", "EMBY_MOUNT_PATH", "POSTEROVERLAY_URL", "POSTEROVERLAY_SERVER",
 }
@@ -219,6 +219,11 @@ class Config:
         self.main_streams = max(0, int(float(env("MAIN_STREAMS", "0") or 0)))
         self.mount_streams = max(0, int(float(env("MOUNT_STREAMS", "0") or 0)))
         self.account_order = "main" if (env("ACCOUNT_ORDER", "mount") or "").strip().lower() == "main" else "mount"
+        # Send an account's streaming through an HTTP proxy, such as a VPN container's
+        # (http://host:8888). Empty = direct. If the proxy stops answering, that account
+        # goes direct until it's back.
+        self.main_proxy = (env("MAIN_PROXY", "") or "").strip()
+        self.mount_proxy = (env("MOUNT_PROXY", "") or "").strip()
         self.user_agent = env("USER_AGENT", "VLC/3.0.20 LibVLC/3.0.20")
         self.strip_prefix = env("STRIP_PREFIX", "1") == "1"
         self.api_delay = float(env("API_DELAY", "0.3"))
@@ -1059,6 +1064,7 @@ ACCOUNT_FULL_FOR = 60  # after the provider says an account is full, leave it al
 IDLE_CLOSE = 60  # seconds without reads before an open file's provider connection is closed
 REFUSED_FULL_FOR = 30  # an account that refused what the other one served is left alone this long
 MOVED_FOR = 600  # ...and that title keeps using the other account this long
+PROXY_RETRY = 120  # an account whose proxy stopped answering goes direct this long
 
 
 class ConnectionPool:
@@ -3237,7 +3243,8 @@ class XtreamFS(fuse.Operations):
         self.stats = Stats()
         clear_read_ahead_dir(cfg)
         self.cache = EdgeCache(cfg.cache_mb * 2**20, cfg.cache_edge_mb * 2**20)
-        self.resolved = {}  # (entry key, account) -> (final URL after redirects, time resolved)
+        self.resolved = {}  # (entry key, account, route) -> (final URL after redirects, time resolved)
+        self.proxy_down = {}  # proxy URL -> time it stopped answering
         # Titles the mount's second account is refused for (its package may leave some categories
         # out): entry key -> time. These stream on the main account instead, for a day.
         # (title, account) -> when that account refused it and the other served it
@@ -3674,7 +3681,7 @@ class XtreamFS(fuse.Operations):
            "series_themes", "tmdb_key", "theme_lookups", "theme_retry_days",
            "posteroverlay_url", "posteroverlay_server",
            "read_ahead_mb", "read_ahead_start_mb", "read_ahead_disk_mb", "quick_stall", "reconnect_tries",
-           "max_streams", "main_streams", "mount_streams", "account_order", "emby_mount_path")
+           "max_streams", "main_streams", "mount_streams", "account_order", "main_proxy", "mount_proxy", "emby_mount_path")
     # Changes to these start a .strm sync (no catalog refresh needed).
     THEME_SETTINGS = ("series_themes", "tmdb_key", "theme_lookups", "theme_retry_days")
     # Changes to these need a fresh catalog refresh to take effect.
@@ -4075,23 +4082,34 @@ class XtreamFS(fuse.Operations):
         requests go there directly. If it stops working (tokens expire), the original
         URL is used again."""
         headers = {"Range": byte_range}
-        rkey = (entry.key, acct)
+        proxy = self._proxy(acct)
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        # Tokenised URLs can be tied to the address they were made for: one per route.
+        rkey = (entry.key, acct, proxy or "")
         cached = self.resolved.get(rkey)
         if cached and time.time() - cached[1] < self.cfg.redirect_ttl:
             t0 = time.time()
             try:
-                r = self.http.get(cached[0], stream=True, timeout=timeout,
-                                  headers=headers, allow_redirects=False)
+                r = self.http.get(cached[0], stream=True, timeout=timeout, headers=headers,
+                                  allow_redirects=False, proxies=proxies)
                 if r.status_code in (200, 206):
                     self.stats.request(entry.key, time.time() - t0, False, True, r.status_code)
                     return r
                 r.close()
+            except requests.exceptions.ProxyError:
+                self._proxy_failed(proxy)
+                return self._get(entry, byte_range, timeout, acct)
             except requests.RequestException:
                 pass
             self.resolved.pop(rkey, None)
         t0 = time.time()
         try:
-            r = self.http.get(self.stream_url(entry, acct), stream=True, timeout=timeout, headers=headers)
+            r = self.http.get(self.stream_url(entry, acct), stream=True, timeout=timeout,
+                              headers=headers, proxies=proxies)
+        except requests.exceptions.ProxyError:
+            # The VPN's proxy isn't answering: this account goes direct for a while.
+            self._proxy_failed(proxy)
+            return self._get(entry, byte_range, timeout, acct)
         except requests.RequestException as e:
             self.stats.error(entry.key, type(e).__name__)
             raise
@@ -4099,6 +4117,26 @@ class XtreamFS(fuse.Operations):
             self.resolved[rkey] = (r.url, time.time())
         self.stats.request(entry.key, time.time() - t0, bool(r.history), False, r.status_code, acct)
         return r
+
+    def _proxy(self, acct):
+        """The proxy this account's streaming goes through now, or "" for direct."""
+        proxy = self.cfg.main_proxy if acct == "main" else self.cfg.mount_proxy
+        if not proxy:
+            return ""
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        down = self.proxy_down.get(proxy)
+        if down:
+            if time.time() - down < PROXY_RETRY:
+                return ""
+            self.proxy_down.pop(proxy, None)
+            log.info("Trying the proxy %s again for the %s account", proxy, acct)
+        return proxy
+
+    def _proxy_failed(self, proxy):
+        if proxy and proxy not in self.proxy_down:
+            log.warning("Proxy %s isn't answering; going direct for %d s", proxy, PROXY_RETRY)
+        self.proxy_down[proxy] = time.time()
 
     def _usage_loop(self):
         """Keep the pool told how many connections each account has in use, so connections

@@ -95,6 +95,12 @@ FIELDS = [
     ("READ_AHEAD_START_MB", "Streaming", "Start reading ahead after (MB)", "number", "16",
      "Only once a file has been read straight through this far, so scans and media "
      "analysis don't download more than they need."),
+    ("MAIN_PROXY", "Streaming", "Main account through proxy", "text", "",
+     "Send the main account's streaming through an HTTP proxy, such as a VPN container's "
+     "(http://<server-ip>:8888). Empty = direct. If the proxy stops answering, the account "
+     "goes direct for 2 minutes, then tries it again. Only the mount's downloads use it."),
+    ("MOUNT_PROXY", "Streaming", "Second account through proxy", "text", "",
+     "The same for the second (MOUNT_USER) account."),
     ("READ_AHEAD_DISK_MB", "Streaming", "Read ahead on disk during playback (MB)", "number", "4096",
      "While a file plays, keep this much downloaded ahead in a file on disk (CACHE_DIR/readahead), "
      "so minutes of even a 4K file are buffered and a provider stall never reaches the player. "
@@ -149,7 +155,7 @@ RESTART = {"USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
 # Settings that only affect streaming through the Plex mount.
 MOUNT_ONLY = {"MAX_STREAMS", "REDIRECT_CACHE_MINUTES", "CACHE_MB", "CACHE_EDGE_MB",
               "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS",
-              "RECONNECT_TRIES", "ACCOUNT_ORDER", "MAIN_STREAMS", "MOUNT_STREAMS",
+              "RECONNECT_TRIES", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "MAIN_STREAMS", "MOUNT_STREAMS",
               "STATS_INTERVAL", "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS",
               "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX"}
 CATEGORY_KEYS = {"MOVIE_CATEGORIES", "SERIES_CATEGORIES", "MOVIE_EXCLUDE", "SERIES_EXCLUDE",
