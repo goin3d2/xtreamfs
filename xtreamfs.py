@@ -1065,6 +1065,7 @@ IDLE_CLOSE = 60  # seconds without reads before an open file's provider connecti
 REFUSED_FULL_FOR = 30  # an account that refused what the other one served is left alone this long
 MOVED_FOR = 600  # ...and that title keeps using the other account this long
 PROXY_RETRY = 120  # an account whose proxy stopped answering goes direct this long
+PROXY_EXIT_TTL = 600  # how often the status page's VPN location is looked up again
 
 
 class ConnectionPool:
@@ -3245,6 +3246,7 @@ class XtreamFS(fuse.Operations):
         self.cache = EdgeCache(cfg.cache_mb * 2**20, cfg.cache_edge_mb * 2**20)
         self.resolved = {}  # (entry key, account, route) -> (final URL after redirects, time resolved)
         self.proxy_down = {}  # proxy URL -> time it stopped answering
+        self.proxy_exits = {}  # proxy URL -> (where its traffic comes out, time looked up)
         # Titles the mount's second account is refused for (its package may leave some categories
         # out): entry key -> time. These stream on the main account instead, for a day.
         # (title, account) -> when that account refused it and the other served it
@@ -4132,6 +4134,44 @@ class XtreamFS(fuse.Operations):
             self.proxy_down.pop(proxy, None)
             log.info("Trying the proxy %s again for the %s account", proxy, acct)
         return proxy
+
+    def route_view(self):
+        """For the status page: how each account's streaming goes out now."""
+        out, now = [], time.time()
+        for a in self.pool.accounts():
+            proxy = self.cfg.main_proxy if a == "main" else self.cfg.mount_proxy
+            if proxy and "://" not in proxy:
+                proxy = "http://" + proxy
+            down = self.proxy_down.get(proxy) if proxy else None
+            if not proxy:
+                route = "direct"
+            elif down and now - down < PROXY_RETRY:
+                route = "fallback"
+            else:
+                route = "proxy"
+            out.append({"account": a, "route": route, "connections": self.pool._ours(a),
+                        "retry_in": int(PROXY_RETRY - (now - down)) if route == "fallback" else None,
+                        "exit": self._proxy_exit(proxy) if route == "proxy" else None})
+        return out
+
+    def _proxy_exit(self, proxy):
+        """Where the proxy's traffic comes out (city, country), looked up now and then."""
+        cached = self.proxy_exits.get(proxy)
+        if cached and time.time() - cached[1] < PROXY_EXIT_TTL:
+            return cached[0]
+        self.proxy_exits[proxy] = (cached[0] if cached else None, time.time())  # one lookup at a time
+
+        def look():
+            try:
+                r = requests.get("http://ip-api.com/json/?fields=status,city,regionName,countryCode",
+                                 proxies={"http": proxy, "https": proxy}, timeout=8)
+                j = r.json()
+                where = ", ".join(x for x in (j.get("city"), j.get("countryCode")) if x) if j.get("status") == "success" else None
+            except Exception:
+                where = None
+            self.proxy_exits[proxy] = (where, time.time())
+        threading.Thread(target=look, daemon=True, name="proxy-exit").start()
+        return cached[0] if cached else None
 
     def _proxy_failed(self, proxy):
         if proxy and proxy not in self.proxy_down:

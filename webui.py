@@ -255,6 +255,7 @@ def start(fs, port, password=""):
                         "strm_dir": fs.cfg.strm_dir,
                         "max_streams": fs.cfg.max_streams,
                         "pool": fs.pool.view(),
+                        "routes": fs.route_view(),
                         "mount": fs.cfg.mount_enabled,
                         "overrides_from_page": sorted(xf.SETTINGS)})
                 if u.path == "/api/log":

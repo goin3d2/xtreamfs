@@ -315,6 +315,7 @@ async function loadStatus(){
     ["Catalog",c.fetched?ago(c.fetched,now):"–",s.last&&s.last.result==="ok"?`last refresh took ${dur(s.last.seconds)}`:""],
     [".strm copy",st?(st.running?"Writing…":(st.error?"Failed":fmtN(st.files))):(d.strm_dir?"–":"Off"),st&&!st.running&&!st.error?`${fmtN(st.written)} written, ${fmtN(st.removed)} removed ${ago(st.time,now)}`:(st&&st.error?esc(st.error):"")],
     ...(d.mount?[["Provider",s.provider?ago(s.provider.time,now):"quiet",s.provider?esc(s.provider.msg.replace(/^Provider, last \d+s: /,"")):"No streaming activity reported yet"]]:[["Mode",".strm only","The Plex mount is turned off (MOUNT=0)"]]),
+    ...(d.mount&&d.routes&&d.routes.some(r=>r.route!=="direct")?[routeCard(d.routes)]:[]),
     ["Provider connections",conns?(conns.max?`${fmtN(conns.active)} of ${fmtN(conns.max)}`:fmtN(conns.active)):"–",connsNote(now)],
     ["Refused titles",fmtN(d.unavailable),"hidden for now, checked again later"],
     ...(s.emby?[["Emby",s.emby.error?"Failed":(s.emby.check?"Connected":fmtN(s.emby.folders||0)+" folders"),s.emby.error?esc(s.emby.error):(s.emby.check?esc(s.emby.check):`reported ${ago(s.emby.time,now)}`)]]:[]),
@@ -458,6 +459,16 @@ async function loadAccount(fresh){
     else{try{const m=(await api("/api/mount-account"+(fresh?"?fresh=1":""))).account;
       $("#mstate").textContent=!m?"":m.ok?`In use for the mount: ${m.status||"Active"}${m.max_connections?`, ${fmtN(m.active_connections??0)} of ${fmtN(m.max_connections)} connections in use`:""}${m.expires?`, expires ${day(m.expires)}`:""}.`:`Set, but not working: ${m.error}`}catch(e){$("#mstate").textContent=e.message}}
   }catch(e){$("#acctstate").textContent="Unavailable";$("#acctdetail").textContent=e.message}
+}
+function routeCard(routes){
+  const names={main:"Main account",mount:"Second account"};
+  const vpn=routes.filter(r=>r.route==="proxy"),fb=routes.filter(r=>r.route==="fallback");
+  const big=fb.length?`<span style="color:var(--bad)">VPN down</span>`:(vpn.length===routes.length?`<span style="color:var(--ok)">VPN</span>`:"VPN + direct");
+  const line=r=>{const n=`${fmtN(r.connections)} connection${r.connections===1?"":"s"}`;
+    if(r.route==="proxy")return `${names[r.account]||r.account}: through the VPN${r.exit?` (${esc(r.exit)})`:""}, ${n}`;
+    if(r.route==="fallback")return `${names[r.account]||r.account}: VPN not answering, direct for now (tries again in ${fmtN(r.retry_in)}s), ${n}`;
+    return `${names[r.account]||r.account}: direct, ${n}`};
+  return ["Streaming route",big,routes.map(line).join("<br>")];
 }
 function poolNote(a){
   const p=poolView,names={main:"main account",mount:"second account"};
