@@ -57,7 +57,7 @@ EDITABLE = {
     "MAX_STREAMS", "USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
     "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS", "LOG_LEVEL",
     "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS", "RECONNECT_TRIES",
-    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY",
+    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "PROXY_MIN_MBPS",
     "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX",
     "EMBY_URL", "EMBY_KEY", "EMBY_PATH", "EMBY_MOUNT_PATH", "POSTEROVERLAY_URL", "POSTEROVERLAY_SERVER",
 }
@@ -224,6 +224,9 @@ class Config:
         # goes direct until it's back.
         self.main_proxy = (env("MAIN_PROXY", "") or "").strip()
         self.mount_proxy = (env("MOUNT_PROXY", "") or "").strip()
+        # A proxy that delivers less than this (MB/s, while actually downloading) is
+        # treated as broken: streaming goes direct for 30 minutes (0 = don't check).
+        self.proxy_min_mbps = max(0.0, float(env("PROXY_MIN_MBPS", "5") or 0))
         self.user_agent = env("USER_AGENT", "VLC/3.0.20 LibVLC/3.0.20")
         self.strip_prefix = env("STRIP_PREFIX", "1") == "1"
         self.api_delay = float(env("API_DELAY", "0.3"))
@@ -1065,6 +1068,9 @@ IDLE_CLOSE = 60  # seconds without reads before an open file's provider connecti
 REFUSED_FULL_FOR = 30  # an account that refused what the other one served is left alone this long
 MOVED_FOR = 600  # ...and that title keeps using the other account this long
 PROXY_RETRY = 120  # an account whose proxy stopped answering goes direct this long
+PROXY_SLOW_RETRY = 1800  # ...and one whose proxy delivers too slowly, this long
+PROXY_SPEED_WINDOW = 60  # the proxy's speed is judged over this many seconds
+PROXY_SPEED_MIN_ACTIVE = 30  # ...of which at least this long spent actually downloading
 PROXY_EXIT_TTL = 600  # how often the status page's VPN location is looked up again
 
 
@@ -1436,6 +1442,17 @@ class StallWatch:
 
 
 STALL_WATCH = StallWatch()
+
+
+def proxy_down(fs, proxy):
+    f = getattr(fs, "proxy_is_down", None)
+    return bool(f and f(proxy))
+
+
+def proxy_read(fs, proxy, nbytes, seconds):
+    f = getattr(fs, "proxy_read", None)
+    if f:
+        f(proxy, nbytes, seconds)
 
 
 class Stats:
@@ -1846,12 +1863,31 @@ class Stream:
             err = None
             # A reader waits on this, so a silent connection is given up on quickly.
             resp = self.resp
+            px = getattr(resp, "xt_proxy", "") if resp is not None else ""
+            if px and proxy_down(self.fs, px):
+                # The proxy was set aside: drop this connection and reconnect (direct).
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                self.resp = None
+                at = self.pos + got
+                try:
+                    r = self._connect(at)
+                except Exception as e:  # the usual reconnect below sorts it out
+                    log.debug("Moving %s off the proxy at %d failed: %s", self.entry.key, at, e)
+                    continue
+                self.resp, self.resp_pos = r, at
+                continue
             STALL_WATCH.begin(token, self.fs.cfg.quick_stall if quick_left else 0, resp)
+            t_read = time.time()
             try:
                 b = resp.raw.read(min(n - got, READ_PIECE)) if resp is not None else b""
             except Exception as e:
                 b, err = b"", e
             fired = STALL_WATCH.end(token)
+            if px:
+                proxy_read(self.fs, px, len(b), time.time() - t_read)
             if not b:
                 at = self.pos + got
                 if self.resp is not None and at < self.size:
@@ -2087,13 +2123,21 @@ class ReadAhead:
                     return
                 err = None
                 resp = self.resp
+                px = getattr(resp, "xt_proxy", "") if resp is not None else ""
+                rerouting = bool(px) and proxy_down(s.fs, px)
                 quick = s.fs.cfg.quick_stall if (quick_left and ahead < QUICK_STALL_BELOW) else 0
-                STALL_WATCH.begin(token, quick, resp)
-                try:
-                    b = resp.raw.read(min(RA_CHUNK, s.size - pos)) if resp is not None else b""
-                except Exception as e:
-                    b, err = b"", e
-                fired = STALL_WATCH.end(token)
+                t_read = time.time()
+                if rerouting:
+                    b = b""  # the proxy was set aside: reconnect (direct) at once
+                else:
+                    STALL_WATCH.begin(token, quick, resp)
+                    try:
+                        b = resp.raw.read(min(RA_CHUNK, s.size - pos)) if resp is not None else b""
+                    except Exception as e:
+                        b, err = b"", e
+                fired = False if rerouting else STALL_WATCH.end(token)
+                if px and not rerouting:
+                    proxy_read(s.fs, px, len(b), time.time() - t_read)
                 if self.stopped:
                     return
                 if not b:
@@ -2106,7 +2150,9 @@ class ReadAhead:
                             pass
                     resuming = self.resume_pending
                     self.resume_pending = False
-                    if resuming:
+                    if rerouting:
+                        delay = 0
+                    elif resuming:
                         # Carrying on after a pause: get a connection back first.
                         if not s.fs.pool.holds(s) and not s.fs.pool.acquire(s, timeout=30):
                             self.failed = "no free provider connection after the pause"
@@ -2157,9 +2203,9 @@ class ReadAhead:
                             return
                         self.resp = r
                     s.fs.stats.reconnect()
-                    if resuming:
-                        log.debug("Reading ahead of %s again after a pause, from %.0f MB",
-                                  s.entry.key, pos / 2**20)
+                    if resuming or rerouting:
+                        log.debug("Reading ahead of %s again (%s), from %.0f MB", s.entry.key,
+                                  "off the proxy" if rerouting else "after a pause", pos / 2**20)
                     else:
                         log.info("Provider connection for %s %s at %.0f MB; picked up again "
                                  "(%s account; the player read from the buffer meanwhile)",
@@ -3269,7 +3315,9 @@ class XtreamFS(fuse.Operations):
         clear_read_ahead_dir(cfg)
         self.cache = EdgeCache(cfg.cache_mb * 2**20, cfg.cache_edge_mb * 2**20)
         self.resolved = {}  # (entry key, account, route) -> (final URL after redirects, time resolved)
-        self.proxy_down = {}  # proxy URL -> time it stopped answering
+        self.proxy_down = {}  # proxy URL -> (go direct until, why)
+        self.proxy_speed = {}  # proxy URL -> [window start, bytes, seconds spent downloading]
+        self.proxy_lock = threading.Lock()
         self.proxy_exits = {}  # proxy URL -> (where its traffic comes out, time looked up)
         # Titles the mount's second account is refused for (its package may leave some categories
         # out): entry key -> time. These stream on the main account instead, for a day.
@@ -3707,7 +3755,7 @@ class XtreamFS(fuse.Operations):
            "series_themes", "tmdb_key", "theme_lookups", "theme_retry_days",
            "posteroverlay_url", "posteroverlay_server",
            "read_ahead_mb", "read_ahead_start_mb", "read_ahead_disk_mb", "quick_stall", "reconnect_tries",
-           "max_streams", "main_streams", "mount_streams", "account_order", "main_proxy", "mount_proxy", "emby_mount_path")
+           "max_streams", "main_streams", "mount_streams", "account_order", "main_proxy", "mount_proxy", "proxy_min_mbps", "emby_mount_path")
     # Changes to these start a .strm sync (no catalog refresh needed).
     THEME_SETTINGS = ("series_themes", "tmdb_key", "theme_lookups", "theme_retry_days")
     # Changes to these need a fresh catalog refresh to take effect.
@@ -4120,6 +4168,7 @@ class XtreamFS(fuse.Operations):
                                   allow_redirects=False, proxies=proxies)
                 if r.status_code in (200, 206):
                     self.stats.request(entry.key, time.time() - t0, False, True, r.status_code)
+                    r.xt_proxy = proxy
                     return r
                 r.close()
             except requests.exceptions.ProxyError:
@@ -4142,39 +4191,73 @@ class XtreamFS(fuse.Operations):
         if r.status_code in (200, 206) and r.history:
             self.resolved[rkey] = (r.url, time.time())
         self.stats.request(entry.key, time.time() - t0, bool(r.history), False, r.status_code, acct)
+        r.xt_proxy = proxy
         return r
+
+    def _proxy_url(self, acct):
+        proxy = self.cfg.main_proxy if acct == "main" else self.cfg.mount_proxy
+        if proxy and "://" not in proxy:
+            proxy = "http://" + proxy
+        return proxy or ""
 
     def _proxy(self, acct):
         """The proxy this account's streaming goes through now, or "" for direct."""
-        proxy = self.cfg.main_proxy if acct == "main" else self.cfg.mount_proxy
+        proxy = self._proxy_url(acct)
         if not proxy:
             return ""
-        if "://" not in proxy:
-            proxy = "http://" + proxy
         down = self.proxy_down.get(proxy)
         if down:
-            if time.time() - down < PROXY_RETRY:
+            if time.time() < down[0]:
                 return ""
-            self.proxy_down.pop(proxy, None)
+            with self.proxy_lock:
+                self.proxy_down.pop(proxy, None)
+                self.proxy_speed.pop(proxy, None)
             log.info("Trying the proxy %s again for the %s account", proxy, acct)
         return proxy
+
+    def proxy_is_down(self, proxy):
+        down = self.proxy_down.get(proxy) if proxy else None
+        return bool(down) and time.time() < down[0]
+
+    def proxy_read(self, proxy, nbytes, seconds):
+        """A read through `proxy` brought `nbytes` after waiting `seconds`. Judges the
+        proxy's speed over a window; one delivering too slowly is set aside for a while."""
+        minimum = self.cfg.proxy_min_mbps
+        if not proxy or not minimum:
+            return
+        now = time.time()
+        with self.proxy_lock:
+            w = self.proxy_speed.get(proxy)
+            if w is None or now - w[0] > PROXY_SPEED_WINDOW:
+                w = self.proxy_speed[proxy] = [now, 0, 0.0]
+            w[1] += nbytes
+            w[2] += seconds
+            if w[2] < PROXY_SPEED_MIN_ACTIVE:
+                return
+            rate = w[1] / w[2] / 2**20
+            del self.proxy_speed[proxy]
+            if rate >= minimum or self.proxy_is_down(proxy):
+                return
+            self.proxy_down[proxy] = (now + PROXY_SLOW_RETRY, f"slow ({rate:.1f} MB/s)")
+        log.warning("Proxy %s is delivering only %.1f MB/s (minimum %g); streaming goes direct "
+                    "for %d minutes. Reconnecting the VPN may get a better server.",
+                    proxy, rate, minimum, PROXY_SLOW_RETRY // 60)
 
     def route_view(self):
         """For the status page: how each account's streaming goes out now."""
         out, now = [], time.time()
         for a in self.pool.accounts():
-            proxy = self.cfg.main_proxy if a == "main" else self.cfg.mount_proxy
-            if proxy and "://" not in proxy:
-                proxy = "http://" + proxy
+            proxy = self._proxy_url(a)
             down = self.proxy_down.get(proxy) if proxy else None
             if not proxy:
                 route = "direct"
-            elif down and now - down < PROXY_RETRY:
+            elif down and now < down[0]:
                 route = "fallback"
             else:
                 route = "proxy"
             out.append({"account": a, "route": route, "connections": self.pool._ours(a),
-                        "retry_in": int(PROXY_RETRY - (now - down)) if route == "fallback" else None,
+                        "retry_in": int(down[0] - now) if route == "fallback" else None,
+                        "why": down[1] if route == "fallback" else None,
                         "exit": self._proxy_exit(proxy) if route == "proxy" else None})
         return out
 
@@ -4198,9 +4281,11 @@ class XtreamFS(fuse.Operations):
         return cached[0] if cached else None
 
     def _proxy_failed(self, proxy):
-        if proxy and proxy not in self.proxy_down:
+        if not proxy:
+            return
+        if not self.proxy_is_down(proxy):
             log.warning("Proxy %s isn't answering; going direct for %d s", proxy, PROXY_RETRY)
-        self.proxy_down[proxy] = time.time()
+        self.proxy_down[proxy] = (time.time() + PROXY_RETRY, "not answering")
 
     def _usage_loop(self):
         """Keep the pool told how many connections each account has in use, so connections

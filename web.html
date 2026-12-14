@@ -463,10 +463,10 @@ async function loadAccount(fresh){
 function routeCard(routes){
   const names={main:"Main account",mount:"Second account"};
   const vpn=routes.filter(r=>r.route==="proxy"),fb=routes.filter(r=>r.route==="fallback");
-  const big=fb.length?`<span style="color:var(--bad)">VPN down</span>`:(vpn.length===routes.length?`<span style="color:var(--ok)">VPN</span>`:"VPN + direct");
+  const big=fb.length?`<span style="color:var(--bad)">${fb.some(r=>/slow/.test(r.why||""))?"VPN slow":"VPN down"}</span>`:(vpn.length===routes.length?`<span style="color:var(--ok)">VPN</span>`:"VPN + direct");
   const line=r=>{const n=`${fmtN(r.connections)} connection${r.connections===1?"":"s"}`;
     if(r.route==="proxy")return `${names[r.account]||r.account}: through the VPN${r.exit?` (${esc(r.exit)})`:""}, ${n}`;
-    if(r.route==="fallback")return `${names[r.account]||r.account}: VPN not answering, direct for now (tries again in ${fmtN(r.retry_in)}s), ${n}`;
+    if(r.route==="fallback")return `${names[r.account]||r.account}: VPN ${esc(r.why||"not answering")}, direct for now (tries again in ${r.retry_in>=120?fmtN(Math.round(r.retry_in/60))+" min":fmtN(r.retry_in)+"s"}), ${n}`;
     return `${names[r.account]||r.account}: direct, ${n}`};
   return ["Streaming route",big,routes.map(line).join("<br>")];
 }
