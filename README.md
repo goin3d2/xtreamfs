@@ -411,6 +411,9 @@ so `TMDB_API_KEY` is needed to look up each show's TVDB id (once per show).
   on a typical IPTV catalog.
 - Files are 0.3 to 1.5 MB each. Turning the setting off deletes them, and
   removed shows lose theirs with the rest of their folder.
+- If Plex's theme server turns requests away (HTTP 401/403 for 5 shows in a row),
+  theme downloads pause for a day with one warning in the log, then are tried again.
+  Themes already saved are kept, and the refused shows are asked again later.
 
 The Plex mount doesn't need this: Plex fetches the same themes itself for shows
 it matches.

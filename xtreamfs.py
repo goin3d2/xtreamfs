@@ -2816,6 +2816,8 @@ class ThemeFinder:
     MIN_BYTES = 16 * 1024
     MAX_BYTES = 25 * 1024 * 1024
     FAILED_RETRY = 12 * 3600
+    REFUSED_IN_A_ROW = 5  # this many refusals (401/403) in a row: the server is turning us away
+    REFUSED_PAUSE = 86400  # ...so theme downloads pause this long, then are tried again
 
     def __init__(self, cfg):
         self.configure(cfg)
@@ -2829,6 +2831,7 @@ class ThemeFinder:
         except (OSError, ValueError):
             self.state = {}
         self.last = {}
+        self.refused_until = 0  # Plex's theme server turned us away: don't ask until then
 
     def configure(self, cfg):
         """Apply settings (also used when they're changed on the settings page)."""
@@ -2917,7 +2920,12 @@ class ThemeFinder:
         t0 = time.time()
         counts = collections.Counter()
         tmdb_ok = bool(self.key)
+        if jobs and time.time() < self.refused_until:
+            log.info("Themes: Plex's theme server was refusing requests; trying again at %s",
+                     time.strftime("%Y-%m-%d %H:%M", time.localtime(self.refused_until)))
+            return 0
         log.info("Themes: checking %d shows", len(jobs))
+        refused = 0
         for i, (rel, tmdb, mtime) in enumerate(jobs, 1):
             st = dict(self.state.get(tmdb) or {})
             try:
@@ -2932,6 +2940,21 @@ class ThemeFinder:
                         continue
                     st["v"] = tvdb
                 r = self.s.get(self.PLEX.format(tvdb), timeout=30)
+                if r.status_code in (401, 403):
+                    # Turned away, not "no theme": leave this show's state as it was.
+                    refused += 1
+                    counts["refused"] += 1
+                    if tvdb and not st.get("v"):
+                        st["v"] = tvdb
+                    if refused >= self.REFUSED_IN_A_ROW:
+                        self.refused_until = time.time() + self.REFUSED_PAUSE
+                        log.warning("Themes: Plex's theme server is refusing requests (HTTP %d); "
+                                    "pausing theme downloads until %s. Themes already saved are kept.",
+                                    r.status_code, time.strftime("%Y-%m-%d %H:%M",
+                                                                 time.localtime(self.refused_until)))
+                        break
+                    continue
+                refused = 0
                 if r.status_code in (404, 410):
                     st.update(s="none", t=time.time())
                     counts["none"] += 1
@@ -2969,8 +2992,9 @@ class ThemeFinder:
         self.save()
         save_manifest(want)
         self.last = dict(counts, time=int(time.time()), checked=len(jobs))
-        log.info("Themes: %d saved, %d not on Plex, %d without a TVDB id, %d failed in %.0fs",
-                 counts["found"], counts["none"], counts["noid"], counts["error"], time.time() - t0)
+        log.info("Themes: %d saved, %d not on Plex, %d without a TVDB id, %d failed%s in %.0fs",
+                 counts["found"], counts["none"], counts["noid"], counts["error"],
+                 f", {counts['refused']} refused" if counts["refused"] else "", time.time() - t0)
         return counts["found"]
 
     def summary(self):
