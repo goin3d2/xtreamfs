@@ -102,7 +102,7 @@ FIELDS = [
     ("MOUNT_PROXY", "Streaming", "Second account through proxy", "text", "",
      "The same for the second (MOUNT_USER) account."),
     ("PROXY_MIN_MBPS", "Streaming", "Minimum VPN speed (MB/s)", "number", "5",
-     "If streaming through a proxy averages less than this while downloading (judged over "
+     "If playback through a proxy averages less than this while downloading (judged over "
      "about a minute), the proxy is set aside and streaming goes direct for 30 minutes, "
      "including what's playing. 0 = don't check."),
     ("READ_AHEAD_DISK_MB", "Streaming", "Read ahead on disk during playback (MB)", "number", "4096",

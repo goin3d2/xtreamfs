@@ -1880,14 +1880,13 @@ class Stream:
                 self.resp, self.resp_pos = r, at
                 continue
             STALL_WATCH.begin(token, self.fs.cfg.quick_stall if quick_left else 0, resp)
-            t_read = time.time()
             try:
                 b = resp.raw.read(min(n - got, READ_PIECE)) if resp is not None else b""
             except Exception as e:
                 b, err = b"", e
             fired = STALL_WATCH.end(token)
-            if px:
-                proxy_read(self.fs, px, len(b), time.time() - t_read)
+            # (A proxy's speed is judged from playback's read-ahead only: these reads are
+            # short ones from scans and file starts, which mostly wait for the provider.)
             if not b:
                 at = self.pos + got
                 if self.resp is not None and at < self.size:
@@ -3309,6 +3308,11 @@ class XtreamFS(fuse.Operations):
         self.cfg = cfg
         self.xt = Xtream(cfg)
         self.http = requests.Session()
+        # Room to keep more finished connections per provider server for reuse (the
+        # default 10 is less than our connection limit, so bursts logged "pool is full").
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        self.http.mount("http://", adapter)
+        self.http.mount("https://", adapter)
         self.http.headers["User-Agent"] = cfg.user_agent
         self.pool = ConnectionPool(cfg.max_streams, cfg)
         self.stats = Stats()
