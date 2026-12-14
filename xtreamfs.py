@@ -21,10 +21,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from errno import EIO, ENOENT
 
@@ -54,7 +56,7 @@ EDITABLE = {
     "SERIES_THEMES", "TMDB_API_KEY", "THEME_LOOKUPS", "THEME_RETRY_DAYS",
     "MAX_STREAMS", "USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
     "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS", "LOG_LEVEL",
-    "READ_AHEAD_MB", "READ_AHEAD_START_MB", "RECONNECT_TRIES",
+    "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS", "RECONNECT_TRIES",
     "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER",
     "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX",
     "EMBY_URL", "EMBY_KEY", "EMBY_PATH", "EMBY_MOUNT_PATH", "POSTEROVERLAY_URL", "POSTEROVERLAY_SERVER",
@@ -239,6 +241,14 @@ class Config:
         # Only once a file has been read straight through this far, so scans and
         # media analysis (short reads) don't download more than they need.
         self.read_ahead_start_mb = max(0.0, float(env("READ_AHEAD_START_MB", "16") or 0))
+        # While a file plays, keep reading this far ahead into a file on disk (in
+        # CACHE_DIR/readahead), so minutes of a high-bitrate file are buffered and a provider
+        # stall doesn't reach the player. Used when larger than READ_AHEAD_MB (0 = memory only).
+        self.read_ahead_disk_mb = max(0.0, float(env("READ_AHEAD_DISK_MB", "4096") or 0))
+        # While a player waits (or little is buffered), a provider connection silent this long
+        # is dropped and picked up again on the other account at once (0 = wait the full
+        # STREAM_TIMEOUT, then retry on the same account first).
+        self.quick_stall = max(0.0, float(env("QUICK_STALL_SECONDS", "3") or 0))
         # When a provider connection drops mid-file, reconnect this many times
         # (waiting 1, 2, 4, 8, 15 s) before giving up.
         self.reconnect_tries = max(0, int(float(env("RECONNECT_TRIES", "5") or 0)))
@@ -1299,6 +1309,126 @@ RA_CHUNK = 256 * 1024
 RA_KEEP_BEHIND = 2 * 1024 * 1024  # kept behind the player, for slightly out-of-order reads
 RA_IDLE = 30  # seconds paused with a full buffer before the connection is let go
 RA_WAIT = 60  # longest a read waits for the read-ahead to bring its bytes
+RA_DISK_KEEP_BEHIND = 64 * 2**20  # on disk, kept behind the player for rewinds
+RA_DISK_MIN_FREE = 10 * 2**30  # leave at least this much free on the disk
+QUICK_STALL_BELOW = 64 * 2**20  # a quick stall switch only while less than this is buffered ahead
+QUICK_SWITCHES = 2  # quick switches in a row before waiting the usual time again
+READ_PIECE = 256 * 1024  # largest single read from a provider connection
+
+
+class RingFile:
+    """A file's bytes [start, end) kept in a fixed-size file on disk, written round and
+    round (position p lives at p % capacity). The caller keeps end - start <= capacity."""
+
+    def __init__(self, path, capacity):
+        self.path, self.cap = path, capacity
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        self.lock = threading.Lock()
+
+    def write(self, pos, b):
+        i, mv = pos % self.cap, memoryview(b)
+        first = min(len(b), self.cap - i)
+        os.pwrite(self.fd, mv[:first], i)
+        if first < len(b):
+            os.pwrite(self.fd, mv[first:], 0)
+
+    def read(self, pos, n):
+        i = pos % self.cap
+        first = min(n, self.cap - i)
+        data = os.pread(self.fd, first, i)
+        if first < n:
+            data += os.pread(self.fd, n - first, 0)
+        return data
+
+    def close(self):
+        with self.lock:
+            fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
+def ring_file(cfg, key, nbytes):
+    """A RingFile for a disk read-ahead, or None (off, or not enough free space)."""
+    d = os.path.join(cfg.cache_dir, "readahead")
+    try:
+        os.makedirs(d, exist_ok=True)
+        if shutil.disk_usage(d).free < nbytes + RA_DISK_MIN_FREE:
+            log.info("Not enough free disk space for a %.0f MB read-ahead of %s; using memory",
+                     nbytes / 2**20, key)
+            return None
+        return RingFile(os.path.join(d, f"{key}-{uuid.uuid4().hex[:8]}.buf"), nbytes)
+    except Exception as e:
+        log.warning("Couldn't start a disk read-ahead for %s: %s", key, e)
+        return None
+
+
+def clear_read_ahead_dir(cfg):
+    """Remove disk read-ahead files left by an earlier run."""
+    d = os.path.join(cfg.cache_dir, "readahead")
+    try:
+        for n in os.listdir(d):
+            if n.endswith(".buf"):
+                os.unlink(os.path.join(d, n))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("Couldn't clear %s: %s", d, e)
+
+
+class StallWatch:
+    """Closes a provider response when one read from it has waited too long, so the
+    reader gives up on it at once (one thread for all of them)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reads = {}  # token -> (deadline, response)
+        self.fired = set()
+        self.thread = None
+
+    def begin(self, token, seconds, resp):
+        if not seconds or resp is None:
+            return
+        with self.lock:
+            self.reads[token] = (time.time() + seconds, resp)
+            self.fired.discard(token)
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, daemon=True, name="stall-watch")
+                self.thread.start()
+
+    def end(self, token):
+        """Whether the watch closed the response."""
+        with self.lock:
+            self.reads.pop(token, None)
+            if token in self.fired:
+                self.fired.discard(token)
+                return True
+            return False
+
+    def _run(self):
+        while True:
+            time.sleep(0.25)
+            now, late = time.time(), []
+            with self.lock:
+                for token, (deadline, resp) in list(self.reads.items()):
+                    if now >= deadline:
+                        del self.reads[token]
+                        self.fired.add(token)
+                        late.append(resp)
+            for resp in late:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+
+STALL_WATCH = StallWatch()
 
 
 class Stats:
@@ -1691,23 +1821,39 @@ class Stream:
         limit = int(cfg.read_ahead_mb * 2**20)
         if (limit and self.resp is not None and self.pos == self.seq_end < self.size
                 and self.seq_bytes >= cfg.read_ahead_start_mb * 2**20):
+            ring = None
+            disk = int(cfg.read_ahead_disk_mb * 2**20)
+            if disk > limit:
+                # Minutes ahead, on disk; the ring also holds what's kept behind the player.
+                ring = ring_file(cfg, self.entry.key, disk + RA_DISK_KEEP_BEHIND + RA_CHUNK)
+                if ring is not None:
+                    limit = disk
             resp, self.resp = self.resp, None
-            self.ra = ReadAhead(self, resp, self.pos, limit)
+            self.ra = ReadAhead(self, resp, self.pos, limit, ring)
 
     def _read_exact(self, n):
         chunks, got, tries, blank = [], 0, 0, 0
+        quick_left = QUICK_SWITCHES
+        token = object()
         while got < n:
             err = None
+            # A reader waits on this, so a silent connection is given up on quickly.
+            resp = self.resp
+            STALL_WATCH.begin(token, self.fs.cfg.quick_stall if quick_left else 0, resp)
             try:
-                b = self.resp.raw.read(n - got) if self.resp is not None else b""
+                b = resp.raw.read(min(n - got, READ_PIECE)) if resp is not None else b""
             except Exception as e:
                 b, err = b"", e
+            fired = STALL_WATCH.end(token)
             if not b:
                 at = self.pos + got
                 if self.resp is not None and at < self.size:
-                    self.resp.close()  # it's broken; don't read from it again
+                    try:
+                        self.resp.close()  # it's broken; don't read from it again
+                    except Exception:
+                        pass
                     self.resp = None
-                    if at == self.resp_pos:
+                    if at == self.resp_pos and not fired:
                         blank += 1  # the provider answered but sent nothing at all
                 if at >= self.size:
                     break
@@ -1720,13 +1866,19 @@ class Stream:
                     # like this: the provider is only slow, so keep trying.
                     self.fs.mark_stalled(self.entry)
                     raise OSError(EIO, "provider sends nothing for this file")
-                if tries >= self.fs.cfg.reconnect_tries:
-                    raise err or OSError(EIO, "provider connection lost")
-                if blank or tries >= 1:
-                    self.fs.avoid_account(self.entry, self)  # try the other account next
-                # The connection dropped (or stalled) before the end: pick up where it stopped.
-                time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
-                tries += 1
+                if fired:
+                    # Silent too long: straight to the other account, without waiting or
+                    # counting it as a failure (a few times in a row at most).
+                    quick_left -= 1
+                    self.fs.avoid_account(self.entry, self)
+                else:
+                    if tries >= self.fs.cfg.reconnect_tries:
+                        raise err or OSError(EIO, "provider connection lost")
+                    if blank or tries >= 1:
+                        self.fs.avoid_account(self.entry, self)  # try the other account next
+                    # The connection dropped (or stalled) before the end: pick up where it stopped.
+                    time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
+                    tries += 1
                 try:
                     r = self._connect(at)
                 except SizeChanged as e:
@@ -1752,12 +1904,14 @@ class Stream:
                 self.resp = r
                 self.resp_pos = at
                 self.fs.stats.reconnect()
-                log.info("Provider connection for %s dropped at %.0f MB; picked up again (%s account)",
-                         self.entry.key, at / 2**20, self.fs.pool.account_of(self))
+                log.info("Provider connection for %s %s at %.0f MB; picked up again (%s account)",
+                         self.entry.key, "went silent" if fired else "dropped", at / 2**20,
+                         self.fs.pool.account_of(self))
                 continue
             chunks.append(b)
             got += len(b)
             self.got_any = True
+            quick_left = QUICK_SWITCHES
         data = b"".join(chunks)
         self._feed(self.pos, data)
         self.pos += got
@@ -1795,26 +1949,51 @@ class Stream:
 class ReadAhead:
     """Keeps reading a playing file ahead of the player, on the stream's own provider
     connection, and reconnects by itself when that connection drops or stalls, so the
-    player reads from memory meanwhile. It lets the connection go when the player has
+    player reads from the buffer meanwhile. The buffer is in memory, or (`ring`) a file on
+    disk holding minutes of the file. It lets the connection go when the player has
     paused with a full buffer, or at the end of the file."""
 
-    def __init__(self, stream, resp, pos, limit):
+    def __init__(self, stream, resp, pos, limit, ring=None):
         self.s = stream
         self.resp = resp
-        self.start = pos  # file offset of buf[0]
-        self.buf = bytearray()
+        self.start = pos  # file offset of the first byte held
+        self._end = pos  # file offset just past the last byte held
+        self.buf = bytearray()  # the bytes, when held in memory
+        self.ring = ring  # or a RingFile on disk
+        self.keep_behind = RA_DISK_KEEP_BEHIND if ring is not None else RA_KEEP_BEHIND
         self.cpos = pos  # where the player has read up to
         self.limit = limit
         self.cond = threading.Condition()
         self.stopped = False
         self.done = False  # the thread has finished (and let go of its connection)
         self.failed = None
+        self.paused = False  # the thread let its connection go while the player paused
+        self.resume_pending = False
         self.last_read = time.time()
         threading.Thread(target=self._run, daemon=True, name="read-ahead").start()
 
     @property
     def end(self):
-        return self.start + len(self.buf)
+        return self._end
+
+    def _resume(self):
+        """The player carried on after a pause: start reading ahead again (under self.cond)."""
+        self.paused = self.done = False
+        self.resume_pending = True
+        self.resp = None
+        threading.Thread(target=self._run, daemon=True, name="read-ahead").start()
+
+    def ahead(self):
+        return self._end - self.cpos
+
+    def _drop_before(self, off):
+        """Forget what's before `off` (under self.cond)."""
+        if off <= self.start:
+            return
+        off = min(off, self._end)
+        if self.ring is None:
+            del self.buf[:off - self.start]
+        self.start = off
 
     def take(self, offset, size):
         """The bytes at `offset`, waiting for them if they're on their way. None when
@@ -1823,25 +2002,31 @@ class ReadAhead:
         want = offset + size
         deadline = time.time() + RA_WAIT
         with self.cond:
-            if offset < self.start or offset > self.end + SKIP_FORWARD:
+            if offset < self.start or offset > self._end + SKIP_FORWARD:
                 return None
             self.cpos = max(self.cpos, offset)
             self.last_read = time.time()
+            if self.paused and not self.stopped and self._end < self.s.size:
+                self._resume()
             self.cond.notify_all()
-            while self.end < want and not self.done:
+            while self._end < want and not self.done:
                 left = deadline - time.time()
                 if left <= 0:
                     break
                 self.cond.wait(left)
-            if self.end < want:
+            if self._end < want or offset < self.start:
                 return None
-            i = offset - self.start
-            data = bytes(self.buf[i:i + size])
+            if self.ring is not None:
+                try:
+                    data = self.ring.read(offset, size)
+                except Exception as e:
+                    log.warning("Disk read-ahead for %s couldn't be read: %s", self.s.entry.key, e)
+                    return None
+            else:
+                i = offset - self.start
+                data = bytes(self.buf[i:i + size])
             self.cpos = max(self.cpos, want)
-            drop = self.cpos - RA_KEEP_BEHIND - self.start
-            if drop > 0:
-                del self.buf[:drop]
-                self.start += drop
+            self._drop_before(self.cpos - self.keep_behind)
             self.cond.notify_all()
         self.s.fs.stats.mem_read()
         return data
@@ -1850,33 +2035,58 @@ class ReadAhead:
         with self.cond:
             self.stopped = True
             r = self.resp
+            done = self.done
             self.cond.notify_all()
         if r is not None:
             try:
                 r.close()  # wakes the thread if it's waiting on the provider
             except Exception:
                 pass
+        if done and self.ring is not None:
+            self.ring.close()  # otherwise the thread removes it as it finishes
+
+    def _store(self, pos, b):
+        """Add bytes read at `pos` (== self._end)."""
+        with self.cond:
+            if self.stopped:
+                return
+            if self.ring is not None:
+                # Never let the end run over the start in the ring.
+                self._drop_before(pos + len(b) - self.ring.cap)
+                self.ring.write(pos, b)
+            else:
+                self.buf += b
+            self._end = pos + len(b)
+            self.cond.notify_all()
 
     def _run(self):
         s, tries = self.s, 0
         last_drop = -1
+        quick_left = QUICK_SWITCHES
+        token = object()
         try:
             while True:
                 with self.cond:
-                    while not self.stopped and self.end - self.cpos >= self.limit:
+                    while not self.stopped and self._end - self.cpos >= self.limit:
                         if time.time() - self.last_read > RA_IDLE:
+                            self.paused = True
                             return  # paused: let the connection go, keep the buffer
                         self.cond.wait(1)
                     if self.stopped:
                         return
-                    pos = self.end
+                    pos = self._end
+                    ahead = self._end - self.cpos
                 if pos >= s.size:
                     return
                 err = None
+                resp = self.resp
+                quick = s.fs.cfg.quick_stall if (quick_left and ahead < QUICK_STALL_BELOW) else 0
+                STALL_WATCH.begin(token, quick, resp)
                 try:
-                    b = self.resp.raw.read(min(RA_CHUNK, s.size - pos)) if self.resp is not None else b""
+                    b = resp.raw.read(min(RA_CHUNK, s.size - pos)) if resp is not None else b""
                 except Exception as e:
                     b, err = b"", e
+                fired = STALL_WATCH.end(token)
                 if self.stopped:
                     return
                 if not b:
@@ -1887,19 +2097,36 @@ class ReadAhead:
                             old.close()  # it's broken; don't read from it again
                         except Exception:
                             pass
-                    if tries >= s.fs.cfg.reconnect_tries:
-                        self.failed = err or "connection closed early"
-                        log.warning("Provider connection for %s dropped at %.0f MB and couldn't "
-                                    "be picked up again: %s", s.entry.key, pos / 2**20,
-                                    scrub(self.failed))
-                        return
-                    if pos == last_drop:
-                        # Stuck at the same spot again: the provider is slow on this
-                        # account; the other account often isn't.
+                    resuming = self.resume_pending
+                    self.resume_pending = False
+                    if resuming:
+                        # Carrying on after a pause: get a connection back first.
+                        if not s.fs.pool.holds(s) and not s.fs.pool.acquire(s, timeout=30):
+                            self.failed = "no free provider connection after the pause"
+                            return
+                        delay = 0
+                    elif fired:
+                        # Silent too long while the player needs data: straight to the
+                        # other account, without waiting or counting it as a failure.
+                        quick_left -= 1
                         s.fs.avoid_account(s.entry, s)
+                        delay = 0
+                    else:
+                        if tries >= s.fs.cfg.reconnect_tries:
+                            self.failed = err or "connection closed early"
+                            log.warning("Provider connection for %s dropped at %.0f MB and couldn't "
+                                        "be picked up again: %s", s.entry.key, pos / 2**20,
+                                        scrub(self.failed))
+                            return
+                        if pos == last_drop:
+                            # Stuck at the same spot again: the provider is slow on this
+                            # account; the other account often isn't.
+                            s.fs.avoid_account(s.entry, s)
+                        delay = RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)]
+                        tries += 1
                     last_drop = pos
-                    time.sleep(RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)])
-                    tries += 1
+                    if delay:
+                        time.sleep(delay)
                     if self.stopped:
                         return
                     try:
@@ -1913,6 +2140,8 @@ class ReadAhead:
                         self.failed = f"HTTP {e.status}"
                         return
                     except Exception as e:
+                        if fired:
+                            tries += 1  # a failed reconnect counts as usual
                         log.debug("Reconnect %d for %s at %d failed: %s", tries, s.entry.key, pos, e)
                         continue
                     with self.cond:
@@ -1921,20 +2150,26 @@ class ReadAhead:
                             return
                         self.resp = r
                     s.fs.stats.reconnect()
-                    log.info("Provider connection for %s dropped at %.0f MB; picked up again "
-                             "(%s account; the player read from the buffer meanwhile)",
-                             s.entry.key, pos / 2**20, s.fs.pool.account_of(s))
+                    if resuming:
+                        log.debug("Reading ahead of %s again after a pause, from %.0f MB",
+                                  s.entry.key, pos / 2**20)
+                    else:
+                        log.info("Provider connection for %s %s at %.0f MB; picked up again "
+                                 "(%s account; the player read from the buffer meanwhile)",
+                                 s.entry.key, f"silent {quick:g}s" if fired else "dropped",
+                                 pos / 2**20, s.fs.pool.account_of(s))
                     continue
                 tries = 0
+                quick_left = QUICK_SWITCHES
                 s.fs.stats.add_bytes(len(b))
                 s._feed(pos, b)
-                with self.cond:
-                    self.buf += b
-                    self.cond.notify_all()
+                self._store(pos, b)
         except Exception as e:
             self.failed = e
-            log.warning("Read-ahead for %s stopped: %s", s.entry.key, scrub(e))
+            if not self.stopped:
+                log.warning("Read-ahead for %s stopped: %s", s.entry.key, scrub(e))
         finally:
+            STALL_WATCH.end(token)
             with self.cond:
                 r, self.resp = self.resp, None
             if r is not None:
@@ -1946,7 +2181,10 @@ class ReadAhead:
                 s.fs.pool.release(s)  # when halted, the stream sorts out its own slot
             with self.cond:
                 self.done = True
+                stopped = self.stopped
                 self.cond.notify_all()
+            if stopped and self.ring is not None:
+                self.ring.close()
 
 
 class Prefetcher:
@@ -2997,6 +3235,7 @@ class XtreamFS(fuse.Operations):
         self.http.headers["User-Agent"] = cfg.user_agent
         self.pool = ConnectionPool(cfg.max_streams, cfg)
         self.stats = Stats()
+        clear_read_ahead_dir(cfg)
         self.cache = EdgeCache(cfg.cache_mb * 2**20, cfg.cache_edge_mb * 2**20)
         self.resolved = {}  # (entry key, account) -> (final URL after redirects, time resolved)
         # Titles the mount's second account is refused for (its package may leave some categories
@@ -3434,7 +3673,7 @@ class XtreamFS(fuse.Operations):
            "strm_nfo_lock", "movie_details", "movie_details_skip", "movie_artwork", "unavailable_retry", "redirect_ttl",
            "series_themes", "tmdb_key", "theme_lookups", "theme_retry_days",
            "posteroverlay_url", "posteroverlay_server",
-           "read_ahead_mb", "read_ahead_start_mb", "reconnect_tries",
+           "read_ahead_mb", "read_ahead_start_mb", "read_ahead_disk_mb", "quick_stall", "reconnect_tries",
            "max_streams", "main_streams", "mount_streams", "account_order", "emby_mount_path")
     # Changes to these start a .strm sync (no catalog refresh needed).
     THEME_SETTINGS = ("series_themes", "tmdb_key", "theme_lookups", "theme_retry_days")

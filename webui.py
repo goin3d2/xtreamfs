@@ -95,6 +95,14 @@ FIELDS = [
     ("READ_AHEAD_START_MB", "Streaming", "Start reading ahead after (MB)", "number", "16",
      "Only once a file has been read straight through this far, so scans and media "
      "analysis don't download more than they need."),
+    ("READ_AHEAD_DISK_MB", "Streaming", "Read ahead on disk during playback (MB)", "number", "4096",
+     "While a file plays, keep this much downloaded ahead in a file on disk (CACHE_DIR/readahead), "
+     "so minutes of even a 4K file are buffered and a provider stall never reaches the player. "
+     "Used when larger than the read-ahead above; it falls back to memory when the disk is low "
+     "on space. 0 = memory only."),
+    ("QUICK_STALL_SECONDS", "Streaming", "Switch account after silence of (seconds)", "number", "3",
+     "While a player is waiting (or little is buffered), a provider connection that sends nothing "
+     "this long is dropped and picked up again on the other account at once. 0 = off."),
     ("RECONNECT_TRIES", "Streaming", "Reconnect attempts", "number", "5",
      "When a provider connection drops mid-file, reconnect this many times "
      "(waiting 1, 2, 4, 8, 15 s) before giving up."),
@@ -140,8 +148,8 @@ RESTART = {"USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
            "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX", "EMBY_URL", "EMBY_KEY", "EMBY_PATH"}
 # Settings that only affect streaming through the Plex mount.
 MOUNT_ONLY = {"MAX_STREAMS", "REDIRECT_CACHE_MINUTES", "CACHE_MB", "CACHE_EDGE_MB",
-              "READ_AHEAD_MB", "READ_AHEAD_START_MB", "RECONNECT_TRIES",
-              "ACCOUNT_ORDER", "MAIN_STREAMS", "MOUNT_STREAMS",
+              "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS",
+              "RECONNECT_TRIES", "ACCOUNT_ORDER", "MAIN_STREAMS", "MOUNT_STREAMS",
               "STATS_INTERVAL", "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS",
               "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX"}
 CATEGORY_KEYS = {"MOVIE_CATEGORIES", "SERIES_CATEGORIES", "MOVIE_EXCLUDE", "SERIES_EXCLUDE",

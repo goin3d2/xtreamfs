@@ -251,6 +251,8 @@ All settings go in `.env`. See `.env.example` for the full list with notes.
 | `PREFETCH_WORKERS` | `2` | How many files are pre-fetched at once, each on a provider connection nobody else needs. Raise it (e.g. 4) when a fast first scan outruns the pre-fetch |
 | `READ_AHEAD_MB` | `64` | While a file plays, keep this much downloaded ahead of the player on the same provider connection, so a slow or dropped connection doesn't stall playback (0 turns it off) |
 | `READ_AHEAD_START_MB` | `16` | Start reading ahead only once a file has been read straight through this far, so scans and media analysis don't download more than they need |
+| `READ_AHEAD_DISK_MB` | `4096` | While a file plays, keep this much downloaded ahead in a file on disk (`CACHE_DIR/readahead`), so minutes of even a 4K remux are buffered and a provider stall never reaches the player. Used when larger than `READ_AHEAD_MB`; the last 64 MB behind the player are kept too, for small rewinds. Falls back to memory when the disk has less than 10 GB free beyond it. Files are removed when playback stops (and at startup). 0 = memory only |
+| `QUICK_STALL_SECONDS` | `3` | While a player is waiting, or less than 64 MB is buffered ahead, a provider connection that sends nothing this long is dropped and picked up again on the other account at once (twice in a row at most, then the usual wait). 0 = off |
 | `RECONNECT_TRIES` | `5` | When a provider connection drops mid-file, reconnect this many times (waiting 1, 2, 4, 8, 15 s) before giving up |
 | `PLEX_URL` | | Plex server address, e.g. `http://<server>:32400`. With `PLEX_TOKEN`, xtreamfs asks Plex to scan the folders each refresh changed |
 | `PLEX_TOKEN` | | Plex token (`PlexOnlineToken` in Plex's `Preferences.xml`); masked in the logs |
