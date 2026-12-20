@@ -105,6 +105,11 @@ FIELDS = [
      "If playback through a proxy averages less than this while downloading (judged over "
      "about a minute), the proxy is set aside and streaming goes direct for 30 minutes, "
      "including what's playing. 0 = don't check."),
+    ("COPY_LIMIT_MBPS", "Streaming", "Copy speed while something plays (MB/s)", "number", "30",
+     "A file read far faster than any video plays (over 40 MB/s for 15 seconds, e.g. copied over "
+     "the network share) is treated as a copy. While anything is playing, a copy downloads at most "
+     "this fast, leaving the rest of the bandwidth to the player; with nothing playing it runs "
+     "at full speed. 0 = no limit."),
     ("READ_AHEAD_DISK_MB", "Streaming", "Read ahead on disk during playback (MB)", "number", "4096",
      "While a file plays, keep this much downloaded ahead in a file on disk (CACHE_DIR/readahead), "
      "so minutes of even a 4K file are buffered and a provider stall never reaches the player. "
@@ -159,7 +164,7 @@ RESTART = {"USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
 # Settings that only affect streaming through the Plex mount.
 MOUNT_ONLY = {"MAX_STREAMS", "REDIRECT_CACHE_MINUTES", "CACHE_MB", "CACHE_EDGE_MB",
               "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS",
-              "RECONNECT_TRIES", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "PROXY_MIN_MBPS", "MAIN_STREAMS", "MOUNT_STREAMS",
+              "RECONNECT_TRIES", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "PROXY_MIN_MBPS", "COPY_LIMIT_MBPS", "MAIN_STREAMS", "MOUNT_STREAMS",
               "STATS_INTERVAL", "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS",
               "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX"}
 CATEGORY_KEYS = {"MOVIE_CATEGORIES", "SERIES_CATEGORIES", "MOVIE_EXCLUDE", "SERIES_EXCLUDE",

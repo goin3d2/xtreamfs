@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from errno import EIO, ENOENT
 
@@ -57,7 +58,7 @@ EDITABLE = {
     "MAX_STREAMS", "USER_AGENT", "CACHE_MB", "CACHE_EDGE_MB", "STATS_INTERVAL",
     "PREFETCH", "PREFETCH_HEAD_MB", "PREFETCH_TAIL_MB", "PREFETCH_WORKERS", "LOG_LEVEL",
     "READ_AHEAD_MB", "READ_AHEAD_START_MB", "READ_AHEAD_DISK_MB", "QUICK_STALL_SECONDS", "RECONNECT_TRIES",
-    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "PROXY_MIN_MBPS",
+    "MAIN_STREAMS", "MOUNT_STREAMS", "ACCOUNT_ORDER", "MAIN_PROXY", "MOUNT_PROXY", "PROXY_MIN_MBPS", "COPY_LIMIT_MBPS",
     "PLEX_URL", "PLEX_TOKEN", "PLEX_PATH", "PLEX_SCAN_MAX",
     "EMBY_URL", "EMBY_KEY", "EMBY_PATH", "EMBY_MOUNT_PATH", "POSTEROVERLAY_URL", "POSTEROVERLAY_SERVER",
 }
@@ -227,6 +228,10 @@ class Config:
         # A proxy that delivers less than this (MB/s, while actually downloading) is
         # treated as broken: streaming goes direct for 30 minutes (0 = don't check).
         self.proxy_min_mbps = max(0.0, float(env("PROXY_MIN_MBPS", "5") or 0))
+        # A file read far faster than any video plays is being copied: while something is
+        # playing, its read-ahead downloads at most this fast (MB/s), leaving the rest of
+        # the bandwidth to the player (0 = no limit).
+        self.copy_limit_mbps = max(0.0, float(env("COPY_LIMIT_MBPS", "30") or 0))
         self.user_agent = env("USER_AGENT", "VLC/3.0.20 LibVLC/3.0.20")
         self.strip_prefix = env("STRIP_PREFIX", "1") == "1"
         self.api_delay = float(env("API_DELAY", "0.3"))
@@ -1327,6 +1332,21 @@ RA_DISK_MIN_FREE = 10 * 2**30  # leave at least this much free on the disk
 QUICK_STALL_BELOW = 64 * 2**20  # a quick stall switch only while less than this is buffered ahead
 QUICK_SWITCHES = 2  # quick switches in a row before waiting the usual time again
 READ_PIECE = 256 * 1024  # largest single read from a provider connection
+COPY_MBPS = 40  # a reader taking more than this (MB/s, sustained) is copying, not playing
+COPY_JUDGE_SECONDS = 15  # ...judged over this long
+PLAYER_ACTIVE = 10  # a player that read within this many seconds counts as playing
+READ_AHEADS = weakref.WeakSet()  # every read-ahead running now
+
+
+def players_active(exclude=None):
+    """Whether anything is playing (a read-ahead that isn't a copy, read from lately)."""
+    now = time.time()
+    for ra in list(READ_AHEADS):
+        if ra is exclude or ra.is_copy or ra.stopped:
+            continue
+        if now - ra.last_read < PLAYER_ACTIVE and ra.taken:
+            return True
+    return False
 
 
 class RingFile:
@@ -2012,6 +2032,13 @@ class ReadAhead:
         self.paused = False  # the thread let its connection go while the player paused
         self.resume_pending = False
         self.last_read = time.time()
+        # Copy or player: judged from how fast the reader takes data.
+        self.is_copy = False
+        self.taken = 0  # bytes the reader has taken
+        self.judge = [time.time(), 0]  # [window start, bytes taken in it]
+        self.held = False  # its download is being held back for a player
+        self.pace = [0.0, 0]  # [window start, bytes] for holding it back
+        READ_AHEADS.add(self)
         threading.Thread(target=self._run, daemon=True, name="read-ahead").start()
 
     @property
@@ -2070,10 +2097,52 @@ class ReadAhead:
             self.cpos = max(self.cpos, want)
             self._drop_before(self.cpos - self.keep_behind)
             self.cond.notify_all()
+            self._judge(len(data))
         self.s.fs.stats.mem_read()
         return data
 
+    def _judge(self, n):
+        """Count bytes the reader took; every so often decide whether it's copying."""
+        self.taken += n
+        now = time.time()
+        self.judge[1] += n
+        span = now - self.judge[0]
+        if span < COPY_JUDGE_SECONDS:
+            return
+        rate = self.judge[1] / span / 2**20
+        self.judge = [now, 0]
+        # A copy being held back can only read as fast as it's let through: it stays a copy
+        # while it keeps up with that.
+        limit = getattr(self.s.fs.cfg, "copy_limit_mbps", 0)
+        threshold = 0.6 * limit if (self.held and limit) else COPY_MBPS
+        was, self.is_copy = self.is_copy, rate > threshold
+        if self.is_copy != was:
+            log.info("%s is being %s (%.0f MB/s)", self.s.entry.key,
+                     "copied" if self.is_copy else "played again", rate)
+
+    def _hold_back(self, n):
+        """For a copy while something plays: wait so its download stays under the limit."""
+        limit = getattr(self.s.fs.cfg, "copy_limit_mbps", 0)
+        hold = bool(limit) and self.is_copy and players_active(exclude=self)
+        if hold != self.held:
+            self.held = hold
+            log.info("%s: copy %s while something plays", self.s.entry.key,
+                     f"held to {limit:g} MB/s" if hold else "back to full speed")
+            self.pace = [time.time(), 0]
+        if not hold:
+            return
+        now = time.time()
+        if now - self.pace[0] > 2:
+            self.pace = [now, 0]
+        self.pace[1] += n
+        wait = self.pace[1] / (limit * 2**20) - (now - self.pace[0])
+        if wait > 0:
+            with self.cond:
+                if not self.stopped:
+                    self.cond.wait(min(wait, 1.0))
+
     def halt(self):
+        READ_AHEADS.discard(self)
         with self.cond:
             self.stopped = True
             r = self.resp
@@ -2216,6 +2285,7 @@ class ReadAhead:
                 s.fs.stats.add_bytes(len(b))
                 s._feed(pos, b)
                 self._store(pos, b)
+                self._hold_back(len(b))
         except Exception as e:
             self.failed = e
             if not self.stopped:
@@ -2235,6 +2305,8 @@ class ReadAhead:
                 self.done = True
                 stopped = self.stopped
                 self.cond.notify_all()
+            if stopped:
+                READ_AHEADS.discard(self)
             if stopped and self.ring is not None:
                 self.ring.close()
 
@@ -3759,7 +3831,7 @@ class XtreamFS(fuse.Operations):
            "series_themes", "tmdb_key", "theme_lookups", "theme_retry_days",
            "posteroverlay_url", "posteroverlay_server",
            "read_ahead_mb", "read_ahead_start_mb", "read_ahead_disk_mb", "quick_stall", "reconnect_tries",
-           "max_streams", "main_streams", "mount_streams", "account_order", "main_proxy", "mount_proxy", "proxy_min_mbps", "emby_mount_path")
+           "max_streams", "main_streams", "mount_streams", "account_order", "main_proxy", "mount_proxy", "proxy_min_mbps", "copy_limit_mbps", "emby_mount_path")
     # Changes to these start a .strm sync (no catalog refresh needed).
     THEME_SETTINGS = ("series_themes", "tmdb_key", "theme_lookups", "theme_retry_days")
     # Changes to these need a fresh catalog refresh to take effect.
